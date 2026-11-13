@@ -3,10 +3,6 @@
 Единое место для путей проекта zavuch 2.
 
 Все сессии и настройки хранятся в <папка проекта>/sessions/.
-Это удобно:
-  • всё лежит рядом с кодом;
-  • легко сделать бэкап;
-  • можно переносить проект вместе с сессиями.
 """
 from pathlib import Path
 
@@ -29,3 +25,21 @@ SETTINGS_FILE     = SESSIONS_DIR / "settings.json"
 # ==== Списки файлов для экспорта / импорта ====
 EJD_FILES  = ["session.pkl", "auth_data.json", "credentials.json"]
 PDOU_FILES = ["pdou_token.json", "pdou_cookies.json"]
+
+
+# ============================================================
+# Утилита: безопасное имя листа Excel
+# ============================================================
+def safe_sheet_name(name: str, max_len: int = 31) -> str:
+    """
+    Обрезает имя листа Excel до допустимого (31 символ)
+    и убирает запрещённые символы: : \\ / ? * [ ]
+    """
+    if not name:
+        return "Лист"
+    for ch in (':', '\\', '/', '?', '*', '[', ']'):
+        name = name.replace(ch, '_')
+    name = name.strip()
+    if not name:
+        return "Лист"
+    return name[:max_len]

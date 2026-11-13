@@ -1,24 +1,21 @@
 # -*- coding: utf-8 -*-
 """
 Вкладка «🔍 Проверка журналов Online».
-Онлайн-проверка накопляемости, средних баллов, КР и пропусков
-без скачивания Excel-журналов.
-
-Расположена сразу после «🔍 Проверка журналов».
+Онлайн-проверка накопляемости, средних баллов, КР и пропусков.
 
 Логика:
-  • Отметки — /core/api/marks по group_ids класса (включая метагруппы).
-  • Пропуски — /core/api/attendances (absence_reason_id 1=н, 2=б),
-    резолв к предмету через /jersey/api/schedule_items.
+  • Отметки — /core/api/marks по group_ids класса.
+  • Пропуски — /core/api/attendances без group_ids (по параллели),
+    фильтр по ученикам класса, затем для каждой пары (student, date)
+    запрос /reports/api/missing/by_student/json — оттуда берём subject_name.
   • Уроки/нед — teachers[0].max_hours, fallback — учебный план.
   • КР — по КТП (/jersey/api/lesson_plans): is_test_planned=true
-    и «Контрольная работа» в названии. Fallback — флаги отметки.
-  • «Математика» для 7-11 не показывается (номинальный предмет).
-  • Колонка «Кол-во отметок для аттестации»:
-        1 ур/нед → 3
-        2 ур/нед → 5
-        ≥3 ур/нед → 7
-  • Произвольный период: старт = 1 сентября текущего учебного года.
+    и «Контрольная работа» в названии.
+  • «Математика» для 7-11 не показывается.
+  • Колонка «Кол-во отметок для аттестации»: 1→3, 2→5, ≥3→7.
+  • Произвольный период: старт = 1 сентября текущего УГ.
+  • Подгруппы одного предмета склеиваются: одна строка на
+    (класс, предмет, ученик); учителя — через « / ».
 """
 import json
 import os
@@ -29,7 +26,7 @@ from PySide6.QtWidgets import (
     QPushButton, QMessageBox, QGroupBox, QTableWidget, QTableWidgetItem,
     QProgressBar, QComboBox, QFileDialog, QCheckBox, QRadioButton,
     QButtonGroup, QDateEdit, QScrollArea, QApplication,
-    QSpinBox, QDoubleSpinBox,
+    QSpinBox, QDoubleSpinBox, QToolButton, QSizePolicy,
 )
 from PySide6.QtCore import QThread, Signal, Qt, QDate
 from PySide6.QtGui import QColor
@@ -54,7 +51,6 @@ def load_project_settings() -> dict:
 
 
 def load_curriculum_from_file(path: str) -> dict:
-    """Загружает УП из xlsx (fallback для уроков/нед)."""
     data = {}
     if not path or not os.path.exists(path):
         return data
@@ -90,7 +86,6 @@ def load_curriculum_from_file(path: str) -> dict:
 
 
 def get_min_marks_required(lessons_per_week: int) -> int:
-    """1→3, 2→5, ≥3→7."""
     if lessons_per_week <= 0:
         return 0
     if lessons_per_week == 1:
@@ -111,14 +106,26 @@ def parse_date_str(date_str):
 
 
 def _normalize_lesson_name(name: str) -> str:
-    """Убирает \\n, лишние пробелы, приводит к одной строке."""
     if not name:
         return ""
     return " ".join(str(name).replace("\n", " ").split()).strip()
 
 
+def _normalize_subject(s: str) -> str:
+    if not s:
+        return ""
+    return " ".join(str(s).replace("\n", " ").lower().split()).strip()
+
+
+def _subjects_match(a: str, b: str) -> bool:
+    a = _normalize_subject(a)
+    b = _normalize_subject(b)
+    if not a or not b:
+        return False
+    return a == b or a in b or b in a
+
+
 def is_control_work_by_mark(mark: dict) -> bool:
-    """Fallback: КР по флагам самой отметки."""
     if not isinstance(mark, dict):
         return False
     if mark.get("is_exam"):
@@ -133,10 +140,6 @@ def is_control_work_by_mark(mark: dict) -> bool:
 
 def is_control_work_by_name(course_lesson_name: str,
                              ktp_control_names: set) -> bool:
-    """
-    КР по названию урока. Сначала точное совпадение с КТП,
-    потом — эвристика по подстроке «контрольная работа».
-    """
     if not course_lesson_name:
         return False
     norm = _normalize_lesson_name(course_lesson_name)
@@ -166,11 +169,115 @@ def mark_value_to_int(mark: dict):
 
 
 def get_academic_year_start() -> int:
-    """Возвращает год начала текущего учебного года."""
     today = datetime.now()
     if today.month >= 9:
         return today.year
     return today.year - 1
+
+
+# ============================================================
+# Сворачиваемая секция
+# ============================================================
+class CollapsibleSection(QWidget):
+    """Сворачиваемый блок с заголовком-кнопкой (▶ / ▼)."""
+
+    def __init__(self, title: str, parent=None, expanded: bool = True,
+                 accent_color: str = "#1d4ed8",
+                 accent_border: str = "#bfdbfe",
+                 accent_bg: str = "#eff6ff",
+                 accent_hover: str = "#dbeafe"):
+        super().__init__(parent)
+        self._title_text = title
+        self._status_suffix = ""
+        self._expanded = expanded
+
+        main_layout = QVBoxLayout(self)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
+
+        self._header_btn = QToolButton()
+        self._header_btn.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        self._header_btn.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self._header_btn.setCheckable(True)
+        self._header_btn.setChecked(expanded)
+        self._header_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._header_btn.clicked.connect(self._on_header_clicked)
+        self._header_btn.setStyleSheet(f"""
+            QToolButton {{
+                border: 1px solid {accent_border};
+                border-radius: 8px;
+                background-color: {accent_bg};
+                padding: 9px 14px;
+                font-weight: 700;
+                font-size: 11pt;
+                color: {accent_color};
+                text-align: left;
+            }}
+            QToolButton:hover {{
+                background-color: {accent_hover};
+            }}
+            QToolButton:checked {{
+                border-bottom-left-radius: 0px;
+                border-bottom-right-radius: 0px;
+                border-bottom: none;
+                background-color: {accent_hover};
+            }}
+        """)
+        main_layout.addWidget(self._header_btn)
+
+        self._content = QWidget()
+        self._content.setObjectName("CollapsibleContent")
+        self._content.setStyleSheet(f"""
+            QWidget#CollapsibleContent {{
+                background-color: #ffffff;
+                border: 1px solid {accent_border};
+                border-top: none;
+                border-bottom-left-radius: 8px;
+                border-bottom-right-radius: 8px;
+            }}
+        """)
+        self._content_layout = QVBoxLayout(self._content)
+        self._content_layout.setContentsMargins(14, 12, 14, 14)
+        self._content_layout.setSpacing(8)
+        main_layout.addWidget(self._content)
+
+        self._apply_state()
+        self._update_header_text()
+
+    def _on_header_clicked(self):
+        self._expanded = self._header_btn.isChecked()
+        self._apply_state()
+        self._update_header_text()
+
+    def _apply_state(self):
+        if self._expanded:
+            self._content.setVisible(True)
+            self._header_btn.setArrowType(Qt.ArrowType.DownArrow)
+        else:
+            self._content.setVisible(False)
+            self._header_btn.setArrowType(Qt.ArrowType.RightArrow)
+
+    def _update_header_text(self):
+        arrow = "▼" if self._expanded else "▶"
+        suffix = f"  —  {self._status_suffix}" if self._status_suffix else ""
+        self._header_btn.setText(f"{arrow}  {self._title_text}{suffix}")
+
+    def content_layout(self) -> QVBoxLayout:
+        return self._content_layout
+
+    def set_expanded(self, expanded: bool):
+        self._expanded = expanded
+        self._header_btn.setChecked(expanded)
+        self._apply_state()
+        self._update_header_text()
+
+    def set_status_suffix(self, text: str):
+        self._status_suffix = text or ""
+        self._update_header_text()
 
 
 # ============================================================
@@ -254,10 +361,12 @@ class OnlineCheckJournalsThread(QThread):
             page += 1
         return all_marks
 
-    def _fetch_attendances(self, group_ids, class_level_id,
-                           start_str, end_str):
-        """Пропуски через /core/api/attendances."""
-        ids_param = ",".join(str(g) for g in group_ids)
+    def _fetch_attendances_by_parallel(self, class_level_id,
+                                       start_str, end_str):
+        """
+        Пропуски по всей параллели (без group_ids).
+        Возвращает плоский список.
+        """
         all_attendances = []
         page = 1
         per_page = 1000
@@ -265,7 +374,6 @@ class OnlineCheckJournalsThread(QThread):
             params = {
                 "academic_year_id": self.academic_year_id,
                 "class_level_id": class_level_id,
-                "group_ids": ids_param,
                 "start_at": start_str,
                 "stop_at": end_str,
                 "page": page,
@@ -286,65 +394,27 @@ class OnlineCheckJournalsThread(QThread):
             page += 1
         return all_attendances
 
-    def _fetch_schedule_items(self, group_ids, start_str, end_str):
-        """Маппинг schedule_lesson_id → group_id."""
+    def _fetch_missing_by_student(self, student_id, date_str):
+        """Детализация пропусков ученика за день — с subject_name."""
         try:
-            s_dt = datetime.strptime(start_str, "%d.%m.%Y")
-            e_dt = datetime.strptime(end_str, "%d.%m.%Y")
-            from_iso = s_dt.strftime("%Y-%m-%d")
-            to_iso = e_dt.strftime("%Y-%m-%d")
-        except Exception:
-            from_iso = start_str
-            to_iso = end_str
-
-        ids_param = ",".join(str(g) for g in group_ids)
-        all_items = []
-        page = 1
-        per_page = 1000
-        while True:
-            params = {
-                "academic_year_id": self.academic_year_id,
-                "group_ids": ids_param,
-                "from": from_iso,
-                "to": to_iso,
-                "page": page,
-                "per_page": per_page,
-                "pid": self.auth.pid,
-                "with_lesson_info": "true",
-                "with_group_class_subject_info": "true",
-            }
-            try:
-                data = self.auth.fetch(
-                    "jersey/api/schedule_items", params=params
-                ) or []
-            except Exception as e:
-                self.log.emit(f"[Online] ❌ /jersey/api/schedule_items: {e}")
-                break
-            if not data:
-                break
-            if isinstance(data, dict):
-                data = data.get("items") or []
-            all_items.extend(data)
-            if len(data) < per_page:
-                break
-            page += 1
-
-        mapping = {}
-        for item in all_items:
-            if not isinstance(item, dict):
-                continue
-            lid = item.get("id")
-            gid = item.get("group_id")
-            if lid is not None and gid is not None:
-                mapping[lid] = gid
-        return mapping
+            data = self.auth.fetch(
+                "https://dnevnik.mos.ru/reports/api/missing/by_student/json",
+                params={
+                    "date": date_str,
+                    "pid": self.auth.pid,
+                    "student_id": student_id,
+                }
+            )
+            if isinstance(data, list):
+                return data
+        except Exception as e:
+            self.log.emit(
+                f"[Online] ❌ missing/by_student "
+                f"({student_id}, {date_str}): {e}"
+            )
+        return []
 
     def _fetch_lesson_plans(self, group_ids):
-        """
-        Загружает КТП и собирает set названий контрольных работ
-        по каждой группе.
-        Возвращает {group_id: {название_КР, ...}}.
-        """
         ids_param = ",".join(str(g) for g in group_ids)
         all_plans = []
         page = 1
@@ -464,21 +534,70 @@ class OnlineCheckJournalsThread(QThread):
 
                 request_group_ids = list(request_group_ids)
 
+                # === Список учеников класса (для фильтрации attendances) ===
+                # Возьмём учеников по любой группе класса — этого достаточно
+                # для множества profile_id.
+                students_ids = set()
+                for g in valid_groups:
+                    try:
+                        st = collector.get_students_for_group(g["id"],
+                                                               class_id) or []
+                    except Exception:
+                        st = []
+                    for s in st:
+                        sid = s.get("id")
+                        if sid is not None:
+                            students_ids.add(sid)
+                    if students_ids:
+                        # если уже набрали — не тянем ещё раз
+                        break
+
                 marks = self._fetch_marks(request_group_ids,
                                           start_str, end_str)
-                attendances = self._fetch_attendances(
-                    request_group_ids, class_level, start_str, end_str
-                )
-                lesson_map = self._fetch_schedule_items(
-                    request_group_ids, start_str, end_str
-                )
                 ktp_map = self._fetch_lesson_plans(request_group_ids)
+
+                # === Пропуски по параллели (без group_ids) ===
+                attendances_all_parallel = self._fetch_attendances_by_parallel(
+                    class_level, start_str, end_str
+                )
+
+                # Фильтруем по ученикам класса и собираем уникальные пары
+                pairs = set()
+                for a in attendances_all_parallel:
+                    if not isinstance(a, dict):
+                        continue
+                    sid = a.get("student_profile_id")
+                    if sid is None or sid not in students_ids:
+                        continue
+                    d = a.get("date")
+                    if not d:
+                        continue
+                    dt = parse_date_str(d)
+                    if dt and self.period_start <= dt <= self.period_end:
+                        pairs.add((sid, d))
 
                 self.log.emit(
                     f"[Online] {class_name}: групп={len(valid_groups)}, "
-                    f"отметок={len(marks)}, пропусков={len(attendances)}, "
-                    f"расписание={len(lesson_map)}, КТП-групп={len(ktp_map)}"
+                    f"отметок={len(marks)}, "
+                    f"пар (ученик,дата)={len(pairs)}, "
+                    f"КТП-групп={len(ktp_map)}"
                 )
+
+                # === Детализация по каждой паре ===
+                missing_by_pair = {}
+                if pairs:
+                    pairs_list = list(pairs)
+                    for i, (sid, d) in enumerate(pairs_list):
+                        if not self._is_running:
+                            break
+                        rec = self._fetch_missing_by_student(sid, d)
+                        if rec:
+                            missing_by_pair[(sid, d)] = rec
+                        if (i + 1) % 20 == 0:
+                            self.log.emit(
+                                f"[Online] {class_name}: "
+                                f"детализация {i+1}/{len(pairs_list)}..."
+                            )
 
                 for group in valid_groups:
                     if not self._is_running:
@@ -486,8 +605,9 @@ class OnlineCheckJournalsThread(QThread):
                     try:
                         rows += self._process_group(
                             collector, class_name, class_level,
-                            class_id, group, marks, attendances,
-                            lesson_map, ktp_map, subgroup_scope
+                            class_id, group, marks,
+                            missing_by_pair,
+                            ktp_map, subgroup_scope
                         )
                     except Exception as e:
                         self.log.emit(
@@ -509,8 +629,9 @@ class OnlineCheckJournalsThread(QThread):
     # Обработка одной группы
     # ------------------------------------------------------------
     def _process_group(self, collector, class_name, class_level,
-                       class_id, group, marks_all, attendances_all,
-                       lesson_map, ktp_map, subgroup_scope):
+                       class_id, group, marks_all,
+                       missing_by_pair,
+                       ktp_map, subgroup_scope):
         group_id = group.get("id")
         subject_name = (
             group.get("subject_name")
@@ -520,10 +641,7 @@ class OnlineCheckJournalsThread(QThread):
         if not group_id:
             return 0
 
-        # --- Пропуск «Математика» для 7-11 ---
-        # В ЭЖД «Математика» есть номинально (для отчётов).
-        # Реальные отметки идут в «Алгебру», «Геометрию»,
-        # «Вероятность и статистику».
+        # Пропуск «Математика» для 7-11
         if class_level >= 7 and subject_name.strip().lower() == "математика":
             self.log.emit(
                 f"[Online] ⏭ Пропуск «Математика» "
@@ -531,7 +649,6 @@ class OnlineCheckJournalsThread(QThread):
             )
             return 0
 
-        # Учитель и часы в неделю
         teacher_name = collector.get_teacher_name(None, group_id) or "Не указан"
         lessons_per_week = 0
         teachers = group.get("teachers") or []
@@ -553,20 +670,17 @@ class OnlineCheckJournalsThread(QThread):
                         break
         min_marks = get_min_marks_required(lessons_per_week)
 
-        # Ученики группы
         students = collector.get_students_for_group(group_id, class_id) or []
         if not students:
             return 0
 
-        # Scope — id группы + её метагруппы
         scope = subgroup_scope.get(group_id, {group_id})
 
-        # Set названий КР: объединяем по всему scope
         ktp_control_names = set()
         for gid in scope:
             ktp_control_names.update(ktp_map.get(gid, set()))
 
-        # Отметки
+        # ----- Отметки -----
         marks_group = []
         for m in marks_all:
             if not isinstance(m, dict):
@@ -586,22 +700,23 @@ class OnlineCheckJournalsThread(QThread):
                 continue
             marks_by_student[sid].append(m)
 
-        # Пропуски
-        absences_by_student = defaultdict(list)
-        for a in attendances_all:
-            if not isinstance(a, dict):
-                continue
-            sid = a.get("student_profile_id")
-            if sid is None:
-                continue
-            lid = a.get("schedule_lesson_id")
-            gid = lesson_map.get(lid)
-            if gid is None or gid not in scope:
-                continue
-            dt = parse_date_str(a.get("date"))
-            if not dt or not (self.period_start <= dt <= self.period_end):
-                continue
-            absences_by_student[sid].append(a)
+        # ----- Пропуски -----
+        # Считаем по missing_by_pair: для каждого ученика и каждого
+        # (sid, date) берём записи с subject_name, матчащим наш предмет.
+        absences_by_student = defaultdict(lambda: {"н": 0, "б": 0})
+        for (sid, d), records in missing_by_pair.items():
+            for rec in records:
+                if not isinstance(rec, dict):
+                    continue
+                subj_in_rec = rec.get("subject_name", "")
+                if not _subjects_match(subj_in_rec, subject_name):
+                    continue
+                reason = rec.get("nonattendance_reason_name") or ""
+                reason_low = str(reason).lower()
+                if "болез" in reason_low:
+                    absences_by_student[sid]["б"] += 1
+                else:
+                    absences_by_student[sid]["н"] += 1
 
         rows_emitted = 0
         for student in students:
@@ -641,16 +756,8 @@ class OnlineCheckJournalsThread(QThread):
                     kr_count += 1
                     kr_marks_count += w
 
-            avg_mark = round(score_sum / weight_sum, 2) if weight_sum else 0.0
-
-            abs_n = 0
-            abs_b = 0
-            for a in absences_by_student.get(sid, []):
-                rid = a.get("absence_reason_id")
-                if rid == 2:
-                    abs_b += 1
-                else:
-                    abs_n += 1
+            abs_n = absences_by_student[sid]["н"]
+            abs_b = absences_by_student[sid]["б"]
 
             row = {
                 "class": class_name,
@@ -659,12 +766,14 @@ class OnlineCheckJournalsThread(QThread):
                 "teacher": teacher_name,
                 "marks_count": marks_count,
                 "min_marks_required": min_marks,
-                "avg_mark": avg_mark,
+                "avg_mark": 0.0,
                 "kr_count": kr_count,
                 "kr_marks_count": kr_marks_count,
                 "abs_n": abs_n,
                 "abs_b": abs_b,
                 "lessons_per_week": lessons_per_week,
+                "_weight_sum": weight_sum,
+                "_score_sum": score_sum,
             }
             self.row_ready.emit(row)
             rows_emitted += 1
@@ -718,15 +827,15 @@ class CheckJournalsOnlineTab(QWidget):
     # UI
     # ================================================================
     def initUI(self):
-        main_layout = QVBoxLayout(self)
-        main_layout.setSpacing(12)
-        main_layout.setContentsMargins(16, 14, 16, 14)
+        outer = QVBoxLayout(self)
+        outer.setSpacing(10)
+        outer.setContentsMargins(16, 14, 16, 14)
 
         title = QLabel("🔍  Проверка журналов Online")
         title.setStyleSheet(
             "font-size: 16pt; font-weight: 700; color: #0f172a; padding: 2px 0 4px 0;"
         )
-        main_layout.addWidget(title)
+        outer.addWidget(title)
 
         subtitle = QLabel(
             "Онлайн-проверка накопляемости, средних баллов, КР и пропусков. "
@@ -734,11 +843,13 @@ class CheckJournalsOnlineTab(QWidget):
         )
         subtitle.setWordWrap(True)
         subtitle.setStyleSheet("color: #64748b; margin-bottom: 4px;")
-        main_layout.addWidget(subtitle)
+        outer.addWidget(subtitle)
 
-        # === Период ===
-        period_group = QGroupBox("📅  Период проверки")
-        period_layout = QVBoxLayout(period_group)
+        # === Секция 1: Период ===
+        self.section_period = CollapsibleSection(
+            "📅  Период проверки", expanded=True
+        )
+        period_layout = self.section_period.content_layout()
 
         rb_row = QHBoxLayout()
         rb_row.setSpacing(14)
@@ -755,15 +866,15 @@ class CheckJournalsOnlineTab(QWidget):
             if code == "Т2":
                 rb.setChecked(True)
         rb_row.addStretch()
-        period_layout.addLayout(rb_row)
+        rb_wrap = QWidget()
+        rb_wrap.setLayout(rb_row)
+        period_layout.addWidget(rb_wrap)
 
         custom_row = QHBoxLayout()
         custom_row.setSpacing(8)
         custom_row.addWidget(QLabel("с:"))
 
-        # Дефолт «Произвольного»: 1 сентября текущего учебного года
         start_year = get_academic_year_start()
-
         self.start_date_edit = QDateEdit()
         self.start_date_edit.setCalendarPopup(True)
         self.start_date_edit.setDisplayFormat("dd.MM.yyyy")
@@ -779,14 +890,20 @@ class CheckJournalsOnlineTab(QWidget):
         self.end_date_edit.setEnabled(False)
         custom_row.addWidget(self.end_date_edit)
         custom_row.addStretch()
-        period_layout.addLayout(custom_row)
+        custom_wrap = QWidget()
+        custom_wrap.setLayout(custom_row)
+        period_layout.addWidget(custom_wrap)
 
         self.rb_group.buttonToggled.connect(self._on_period_changed)
-        main_layout.addWidget(period_group)
+        outer.addWidget(self.section_period)
 
-        # === Параллели и классы ===
-        classes_group = QGroupBox("🎓  Параллели и классы (5-11)")
-        classes_layout = QVBoxLayout(classes_group)
+        # === Секция 2: Параллели и классы ===
+        self.section_classes = CollapsibleSection(
+            "🎓  Параллели и классы (5-11)", expanded=True,
+            accent_color="#7c3aed", accent_border="#c4b5fd",
+            accent_bg="#f5f3ff", accent_hover="#ede9fe",
+        )
+        classes_layout = self.section_classes.content_layout()
 
         top_row = QHBoxLayout()
         self.load_classes_btn = QPushButton("📋  Загрузить классы")
@@ -822,7 +939,9 @@ class CheckJournalsOnlineTab(QWidget):
             padding: 5px 10px; font-weight: 700;
         """)
         top_row.addWidget(self.selected_count_label)
-        classes_layout.addLayout(top_row)
+        top_row_wrap = QWidget()
+        top_row_wrap.setLayout(top_row)
+        classes_layout.addWidget(top_row_wrap)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -835,12 +954,18 @@ class CheckJournalsOnlineTab(QWidget):
         self.classes_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         scroll.setWidget(self.classes_widget)
         classes_layout.addWidget(scroll)
-        main_layout.addWidget(classes_group)
+        outer.addWidget(self.section_classes)
 
-        # === Управление ===
-        control_group = QGroupBox("⚙️  Управление")
-        control_layout = QHBoxLayout(control_group)
-        control_layout.setSpacing(10)
+        # === Секция 3: Управление ===
+        self.section_control = CollapsibleSection(
+            "⚙️  Управление", expanded=True,
+            accent_color="#0369a1", accent_border="#7dd3fc",
+            accent_bg="#f0f9ff", accent_hover="#e0f2fe",
+        )
+        control_layout = self.section_control.content_layout()
+
+        ctl_row = QHBoxLayout()
+        ctl_row.setSpacing(10)
 
         self.check_btn = QPushButton("🔍  Проверить выбранные классы")
         self.check_btn.setMinimumHeight(42)
@@ -855,7 +980,7 @@ class CheckJournalsOnlineTab(QWidget):
             QPushButton:disabled { background-color: #cbd5e1; color: #64748b; }
         """)
         self.check_btn.clicked.connect(self.check_selected)
-        control_layout.addWidget(self.check_btn)
+        ctl_row.addWidget(self.check_btn)
 
         self.stop_btn = QPushButton("⏹  Остановить")
         self.stop_btn.setMinimumHeight(42)
@@ -870,9 +995,9 @@ class CheckJournalsOnlineTab(QWidget):
             QPushButton:disabled { background: #f1f5f9; color: #94a3b8; border-color: #e2e8f0; }
         """)
         self.stop_btn.clicked.connect(self.stop_check)
-        control_layout.addWidget(self.stop_btn)
+        ctl_row.addWidget(self.stop_btn)
 
-        control_layout.addStretch()
+        ctl_row.addStretch()
 
         self.export_btn = QPushButton("📊  Экспорт в Excel")
         self.export_btn.setMinimumHeight(36)
@@ -886,77 +1011,75 @@ class CheckJournalsOnlineTab(QWidget):
             QPushButton:disabled { background-color: #cbd5e1; color: #64748b; }
         """)
         self.export_btn.clicked.connect(self.export_to_excel)
-        control_layout.addWidget(self.export_btn)
+        ctl_row.addWidget(self.export_btn)
 
-        main_layout.addWidget(control_group)
+        ctl_wrap = QWidget()
+        ctl_wrap.setLayout(ctl_row)
+        control_layout.addWidget(ctl_wrap)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setVisible(False)
-        main_layout.addWidget(self.progress_bar)
+        control_layout.addWidget(self.progress_bar)
+        outer.addWidget(self.section_control)
 
-        # === Фильтры ===
-        filter_group = QGroupBox("🔎  Фильтры")
-        filter_group.setStyleSheet("""
-            QGroupBox {
-                font-size: 11pt; font-weight: 700;
-                color: #0369a1; border: 1px solid #7dd3fc;
-                border-radius: 10px; margin-top: 12px;
-                padding: 18px 14px 14px 14px; background: #ffffff;
-            }
-            QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 6px; }
-        """)
-        filter_layout = QGridLayout(filter_group)
-        filter_layout.setVerticalSpacing(8)
-        filter_layout.setHorizontalSpacing(10)
+        # === Секция 4: Фильтры ===
+        self.section_filters = CollapsibleSection(
+            "🔎  Фильтры", expanded=True,
+            accent_color="#0369a1", accent_border="#7dd3fc",
+            accent_bg="#f0f9ff", accent_hover="#e0f2fe",
+        )
+        filter_grid = QGridLayout()
+        filter_grid.setVerticalSpacing(8)
+        filter_grid.setHorizontalSpacing(10)
 
-        filter_layout.addWidget(QLabel("Класс:"), 0, 0)
+        filter_grid.addWidget(QLabel("Класс:"), 0, 0)
         self.filter_class = QLineEdit()
         self.filter_class.setPlaceholderText("напр. 5А")
         self.filter_class.setFixedWidth(100)
         self.filter_class.textChanged.connect(self.apply_filter)
-        filter_layout.addWidget(self.filter_class, 0, 1)
+        filter_grid.addWidget(self.filter_class, 0, 1)
 
-        filter_layout.addWidget(QLabel("Предмет:"), 0, 2)
+        filter_grid.addWidget(QLabel("Предмет:"), 0, 2)
         self.filter_subject = QLineEdit()
         self.filter_subject.setPlaceholderText("напр. Математика")
         self.filter_subject.setFixedWidth(160)
         self.filter_subject.textChanged.connect(self.apply_filter)
-        filter_layout.addWidget(self.filter_subject, 0, 3)
+        filter_grid.addWidget(self.filter_subject, 0, 3)
 
-        filter_layout.addWidget(QLabel("Ученик:"), 0, 4)
+        filter_grid.addWidget(QLabel("Ученик:"), 0, 4)
         self.filter_student = QLineEdit()
         self.filter_student.setPlaceholderText("ФИО")
         self.filter_student.setFixedWidth(180)
         self.filter_student.textChanged.connect(self.apply_filter)
-        filter_layout.addWidget(self.filter_student, 0, 5)
+        filter_grid.addWidget(self.filter_student, 0, 5)
 
-        filter_layout.addWidget(QLabel("Учитель:"), 0, 6)
+        filter_grid.addWidget(QLabel("Учитель:"), 0, 6)
         self.filter_teacher = QLineEdit()
         self.filter_teacher.setPlaceholderText("ФИО")
         self.filter_teacher.setFixedWidth(180)
         self.filter_teacher.textChanged.connect(self.apply_filter)
-        filter_layout.addWidget(self.filter_teacher, 0, 7)
+        filter_grid.addWidget(self.filter_teacher, 0, 7)
 
         self.problems_only_cb = QCheckBox("Только проблемные")
         self.problems_only_cb.setStyleSheet("font-weight: 700; color: #b91c1c;")
         self.problems_only_cb.stateChanged.connect(self.apply_filter)
-        filter_layout.addWidget(self.problems_only_cb, 1, 0, 1, 2)
+        filter_grid.addWidget(self.problems_only_cb, 1, 0, 1, 2)
 
-        filter_layout.addWidget(QLabel("Накопляемость <"), 1, 2)
+        filter_grid.addWidget(QLabel("Накопляемость <"), 1, 2)
         self.filter_accumulation_spin = QSpinBox()
         self.filter_accumulation_spin.setRange(0, 100)
         self.filter_accumulation_spin.setSuffix(" %")
         self.filter_accumulation_spin.setFixedWidth(90)
         self.filter_accumulation_spin.valueChanged.connect(self.apply_filter)
-        filter_layout.addWidget(self.filter_accumulation_spin, 1, 3)
+        filter_grid.addWidget(self.filter_accumulation_spin, 1, 3)
 
-        filter_layout.addWidget(QLabel("Средний балл <"), 1, 4)
+        filter_grid.addWidget(QLabel("Средний балл <"), 1, 4)
         self.filter_avg_spin = QDoubleSpinBox()
         self.filter_avg_spin.setRange(2.0, 5.0)
         self.filter_avg_spin.setSingleStep(0.1)
         self.filter_avg_spin.setFixedWidth(90)
         self.filter_avg_spin.valueChanged.connect(self.apply_filter)
-        filter_layout.addWidget(self.filter_avg_spin, 1, 5)
+        filter_grid.addWidget(self.filter_avg_spin, 1, 5)
 
         self.clear_filters_btn = QPushButton("Очистить фильтры")
         self.clear_filters_btn.setStyleSheet("""
@@ -967,11 +1090,14 @@ class CheckJournalsOnlineTab(QWidget):
             QPushButton:hover { background: #ffe4e6; }
         """)
         self.clear_filters_btn.clicked.connect(self.clear_filters)
-        filter_layout.addWidget(self.clear_filters_btn, 1, 7)
+        filter_grid.addWidget(self.clear_filters_btn, 1, 7)
 
-        main_layout.addWidget(filter_group)
+        filters_wrap = QWidget()
+        filters_wrap.setLayout(filter_grid)
+        self.section_filters.content_layout().addWidget(filters_wrap)
+        outer.addWidget(self.section_filters)
 
-        # === Таблица ===
+        # === Таблица предпросмотра ===
         self.results_table = QTableWidget()
         self.results_table.setAlternatingRowColors(True)
         self.results_table.setSortingEnabled(True)
@@ -990,7 +1116,7 @@ class CheckJournalsOnlineTab(QWidget):
             "Пропуски (н)", "Пропуски (б)",
         ])
         self.results_table.verticalHeader().setDefaultSectionSize(28)
-        main_layout.addWidget(self.results_table, 1)
+        outer.addWidget(self.results_table, 1)
 
         self.status_label = QLabel("Готов к работе")
         self.status_label.setStyleSheet("""
@@ -998,7 +1124,7 @@ class CheckJournalsOnlineTab(QWidget):
             border-radius: 6px; padding: 7px 10px;
             font-weight: 600;
         """)
-        main_layout.addWidget(self.status_label)
+        outer.addWidget(self.status_label)
 
         self._load_settings()
 
@@ -1010,8 +1136,6 @@ class CheckJournalsOnlineTab(QWidget):
         self.start_date_edit.setEnabled(is_custom)
         self.end_date_edit.setEnabled(is_custom)
 
-        # При выборе «Произвольного» — старт = 1 сентября текущего УГ,
-        # если пользователь ещё не выставил свою дату
         if is_custom:
             start_year = get_academic_year_start()
             current = self.start_date_edit.date()
@@ -1263,6 +1387,72 @@ class CheckJournalsOnlineTab(QWidget):
         self.all_results.append(row)
 
     def _on_check_finished(self, count):
+        # Мерж дублирующихся строк (по подгруппам одного предмета)
+        merged = {}
+        order = []
+
+        for r in self.all_results:
+            key = (r.get("class", ""), r.get("subject", ""),
+                   r.get("student", ""))
+            if key not in merged:
+                merged[key] = {
+                    "class": r["class"],
+                    "subject": r["subject"],
+                    "student": r["student"],
+                    "teachers": [],
+                    "marks_count": 0,
+                    "min_marks_required": 0,
+                    "kr_count": 0,
+                    "kr_marks_count": 0,
+                    "abs_n": 0,
+                    "abs_b": 0,
+                    "lessons_per_week": 0,
+                    "_weight_sum": 0,
+                    "_score_sum": 0,
+                }
+                order.append(key)
+
+            agg = merged[key]
+
+            t = r.get("teacher", "") or "Не указан"
+            if t not in agg["teachers"]:
+                agg["teachers"].append(t)
+
+            agg["marks_count"] += r.get("marks_count", 0)
+            agg["kr_count"] += r.get("kr_count", 0)
+            agg["kr_marks_count"] += r.get("kr_marks_count", 0)
+            agg["abs_n"] += r.get("abs_n", 0)
+            agg["abs_b"] += r.get("abs_b", 0)
+            agg["_weight_sum"] += r.get("_weight_sum", 0)
+            agg["_score_sum"] += r.get("_score_sum", 0)
+            if r.get("min_marks_required", 0) > agg["min_marks_required"]:
+                agg["min_marks_required"] = r["min_marks_required"]
+            if r.get("lessons_per_week", 0) > agg["lessons_per_week"]:
+                agg["lessons_per_week"] = r["lessons_per_week"]
+
+        final_rows = []
+        for key in order:
+            agg = merged[key]
+            w_sum = agg["_weight_sum"]
+            s_sum = agg["_score_sum"]
+            avg = round(s_sum / w_sum, 2) if w_sum else 0.0
+            final_rows.append({
+                "class": agg["class"],
+                "subject": agg["subject"],
+                "student": agg["student"],
+                "teacher": " / ".join(agg["teachers"]) or "Не указан",
+                "marks_count": agg["marks_count"],
+                "min_marks_required": agg["min_marks_required"],
+                "avg_mark": avg,
+                "kr_count": agg["kr_count"],
+                "kr_marks_count": agg["kr_marks_count"],
+                "abs_n": agg["abs_n"],
+                "abs_b": agg["abs_b"],
+                "lessons_per_week": agg["lessons_per_week"],
+            })
+
+        self.all_results = final_rows
+
         self._is_loading = False
         self.check_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
@@ -1272,7 +1462,9 @@ class CheckJournalsOnlineTab(QWidget):
         if self.all_results:
             self.export_btn.setEnabled(True)
         self.apply_filter()
-        self.append_to_status(f"✅ Проверка завершена. Строк: {count}")
+        self.append_to_status(
+            f"✅ Проверка завершена. Строк: {len(self.all_results)}"
+        )
 
     def stop_check(self):
         if self.check_thread and self.check_thread.isRunning():
@@ -1400,7 +1592,7 @@ class CheckJournalsOnlineTab(QWidget):
         self.results_table.setColumnWidth(0, 70)
         self.results_table.setColumnWidth(1, 200)
         self.results_table.setColumnWidth(2, 220)
-        self.results_table.setColumnWidth(3, 200)
+        self.results_table.setColumnWidth(3, 260)
         self.results_table.setColumnWidth(4, 110)
         self.results_table.setColumnWidth(5, 150)
         self.results_table.setColumnWidth(6, 110)
@@ -1487,7 +1679,7 @@ class CheckJournalsOnlineTab(QWidget):
                     ws.cell(row=row_idx, column=7).fill = red_fill
 
             widths = {
-                "A": 8, "B": 28, "C": 32, "D": 28,
+                "A": 8, "B": 28, "C": 32, "D": 34,
                 "E": 14, "F": 18, "G": 13, "H": 10,
                 "I": 14, "J": 13, "K": 13, "L": 14,
             }

@@ -15,8 +15,9 @@ from ui.console import EmittingStream
 from ui.check_results_tab_5_9 import CheckResultsTab5_9
 from ui.check_results_tab_10_11 import CheckResultsTab10_11
 from ui.check_results_tab_5_9_online import CheckResultsTab5_9Online
-from ui.check_journals_online_tab import CheckJournalsOnlineTab  # NEW
+from ui.check_journals_online_tab import CheckJournalsOnlineTab
 from ui.missing_tab import MissingTab
+from ui.missing_class_tab import MissingClassTab
 from ui.settings_tab import SettingsTab
 from ui.ktp_check_tab import KTPCheckTab
 from ui.ktp_check_tab_main import KTPMainCheckTab
@@ -165,12 +166,13 @@ class MainWindow(QMainWindow):
 
         self.download_tab = DownloadTab(self)
         self.check_tab = CheckTab(self)
-        self.check_journals_online_tab = CheckJournalsOnlineTab(self)  # NEW
+        self.check_journals_online_tab = CheckJournalsOnlineTab(self)
         self.notify_tab = NotifyTab(self)
         self.check_results_tab_5_9 = CheckResultsTab5_9(self)
         self.check_results_tab_10_11 = CheckResultsTab10_11(self)
         self.check_results_tab_5_9_online = CheckResultsTab5_9Online(self)
         self.missing_tab = MissingTab(self)
+        self.missing_class_tab = MissingClassTab(self)   # NEW
         self.ktp_main_check_tab = KTPMainCheckTab(self)
         self.ktp_check_tab = KTPCheckTab(self)
         self.pdou_tab = PDOUTab(self)
@@ -180,7 +182,7 @@ class MainWindow(QMainWindow):
             ("📥  Скачивание журналов", self.download_tab, "ejd"),
             ("🔍  Проверка журналов", self.check_tab, "ejd"),
             ("🔍  Проверка журналов Online",
-             self.check_journals_online_tab, "ejd"),  # NEW
+             self.check_journals_online_tab, "ejd"),
             ("🎯  Проверка итогов (5-9)", self.check_results_tab_5_9, "ejd"),
             ("🎯  Проверка итогов Online",
              self.check_results_tab_5_9_online, "ejd"),
@@ -190,7 +192,8 @@ class MainWindow(QMainWindow):
             ("🔍  Проверка КТП (ВД)", self.ktp_check_tab, "ejd"),
             ("🎨  Кружки ПДОУ", self.pdou_tab, "pdou"),
             ("📋  Заявления ПДОУ", self.pdou_requests_tab, "pdou"),
-            ("📊  Пропуски занятий", self.missing_tab, "ejd"),
+            ("📊  Пропуски по ученикам", self.missing_tab, "ejd"),
+            ("📊  Пропуски по классам", self.missing_class_tab, "ejd"),
             ("📨  Уведомления родителям", self.notify_tab, "ejd"),
             ("⚙️  Настройки", self.settings_tab, "ejd"),
         ]
@@ -198,12 +201,13 @@ class MainWindow(QMainWindow):
         tabs_with_auth = [
             self.download_tab,
             self.check_tab,
-            self.check_journals_online_tab,  # NEW
+            self.check_journals_online_tab,
             self.notify_tab,
             self.check_results_tab_5_9,
             self.check_results_tab_5_9_online,
             self.check_results_tab_10_11,
             self.missing_tab,
+            self.missing_class_tab,   # NEW
             self.ktp_main_check_tab,
             self.ktp_check_tab,
             self.pdou_tab,
