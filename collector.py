@@ -2,6 +2,8 @@
 from collections import defaultdict
 from datetime import datetime, timedelta
 
+from students_filter import active_students
+
 
 class MarksDataCollector:
     """Класс для сбора данных об отметках"""
@@ -193,6 +195,80 @@ class MarksDataCollector:
     # ================================================================
     # КЛАССЫ
     # ================================================================
+    # Краткие обозначения корпусов: (часть названия/адреса, код)
+    BUILDING_CODES = (
+        ("лихач", "ЗИЛ"), ("зил", "ЗИЛ"),
+        ("домодедов", "ДМД"),
+        ("захаров", "ИНЖ"),
+        ("совхоз", "ИНЖ"), ("ленин", "ИНЖ"),
+        ("елецк", "ЕЛ"),
+    )
+
+    @classmethod
+    def building_code(cls, text):
+        t = str(text or "").lower()
+        for part, code in cls.BUILDING_CODES:
+            if part in t:
+                return code
+        return ""
+
+    def _get_building_names(self):
+        """{building_id: «название адрес»} — если портал отдаёт справочник."""
+        cached = self.__dict__.get("_building_names")
+        if cached is not None:
+            return cached
+        names = {}
+        for ep in ("core/api/buildings", "core/api/schools/buildings"):
+            try:
+                data = self.auth.fetch(ep, params={"pid": self.auth.pid})
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                data = data.get("items") or data.get("data") or []
+            if isinstance(data, list) and data:
+                for b in data:
+                    if not isinstance(b, dict):
+                        continue
+                    txt = " ".join(str(b.get(k) or "") for k in
+                                   ("name", "short_name", "address",
+                                    "full_name", "title"))
+                    if b.get("id") is not None:
+                        names[b.get("id")] = txt.strip()
+                break
+        self._building_names = names
+        return names
+
+    @staticmethod
+    def _is_ndo_class(cl, class_name=""):
+        """Класс надомного обучения (НДО)?
+
+        Портал отдаёт такие классы при with_home_based=true. Признак
+        ищем в любом булевом поле с «home»/«ndo» в названии
+        (home_based, is_home_based, is_ndo …), а также по «НДО» в названии.
+        """
+        try:
+            for k, v in cl.items():
+                kl = str(k).lower()
+                if ("home" in kl or "ndo" in kl) and v is True:
+                    return True
+        except Exception:
+            pass
+        return "НДО" in str(class_name or cl.get("name", "")).upper()
+
+    @staticmethod
+    def _class_building_text(cl):
+        """Текст про корпус из самого class_unit (если он там есть)."""
+        parts = []
+        for k, v in cl.items():
+            kl = str(k).lower()
+            if "building" in kl or "address" in kl or "корпус" in kl:
+                if isinstance(v, dict):
+                    parts.append(" ".join(str(x) for x in v.values()
+                                          if isinstance(x, (str, int))))
+                elif isinstance(v, str):
+                    parts.append(v)
+        return " ".join(parts).strip()
+
     def get_classes(self):
         """Получение списка всех классов школы (только 1-11 классы)"""
         try:
@@ -220,8 +296,24 @@ class MarksDataCollector:
                     "name": class_name,
                     "level": class_level,
                     "student_count": cl.get("student_count", 0),
+                    "is_ndo": self._is_ndo_class(cl, class_name),
+                    "building_id": cl.get("building_id"),
+                    "building": self._class_building_text(cl),
                 })
 
+            need_dict = any(not c["building"] and c["building_id"] is not None
+                            for c in classes)
+            names = self._get_building_names() if need_dict else {}
+            for c in classes:
+                txt = c["building"] or names.get(c["building_id"], "")
+                if txt and not c["building"]:
+                    c["building"] = txt
+                c["building_code"] = self.building_code(txt)
+            try:                       # запоминаем «класс → корпус»
+                import building_map
+                building_map.update_from_classes(classes)
+            except Exception:
+                pass
             return classes
 
         except Exception:
@@ -297,8 +389,10 @@ class MarksDataCollector:
                         if teacher_id:
                             self.teacher_cache[str(teacher_id)] = full_name
 
-            # Затем — гарантированный запрос через /jersey/api/groups
-            group_ids = [g.get('id') for g in data if g.get('id')]
+            # Старый портал (/jersey/api/groups) спрашиваем только про
+            # группы, учитель которых так и остался неизвестен
+            group_ids = [g.get('id') for g in data if g.get('id')
+                         and str(g.get('id')) not in self.group_teacher_cache]
             if group_ids:
                 self._fetch_teachers_for_groups(group_ids)
         except Exception as e:
@@ -383,12 +477,12 @@ class MarksDataCollector:
                     'per_page': 1000,
                     'pid': self.auth.pid,
                     'with_archived_groups': 'true',
-                    'with_deleted': 'true',
                     'with_final_marks': 'true',
                     'with_groups': 'true',
                     'with_home_based': 'true',
                 }
             ) or []
+            data = active_students(data)      # без выбывших
 
             for student in data:
                 student_class_level = self.class_level_cache.get(class_id, 0)
@@ -398,6 +492,7 @@ class MarksDataCollector:
                         83558: 'Т1',
                         83559: 'Т2',
                         83560: 'Т3',
+                        110577: 'Т1',      # 2026/2027
                     }
                 else:
                     PERIOD_MAPPING = {
@@ -458,6 +553,27 @@ class MarksDataCollector:
 
         except Exception as e:
             print(f"Ошибка получения учеников: {e}")
+            return []
+
+    # ================================================================
+    # УЧЕНИКИ КЛАССА
+    # ================================================================
+    def get_students_for_class(self, class_id):
+        """Все обучающиеся класса (по всем подгруппам), без выбывших."""
+        try:
+            data = self.auth.fetch(
+                "core/api/student_profiles",
+                params={
+                    'academic_year_id': self.auth.aid,
+                    'class_unit_ids': class_id,
+                    'per_page': 1000,
+                    'pid': self.auth.pid,
+                    'with_home_based': 'true',
+                }
+            ) or []
+            return active_students(data)
+        except Exception as e:
+            print(f"Ошибка получения учеников класса: {e}")
             return []
 
     # ================================================================

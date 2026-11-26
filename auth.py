@@ -735,7 +735,11 @@ class dn_Auth:
     #  Резерв: cookies из браузера
     # ================================================================
     def login_from_browser(self, browser='auto'):
-        import browser_cookie3
+        try:
+            import browser_cookie3
+        except ImportError as e:
+            print(f"[auth] browser_cookie3 недоступен: {e}", flush=True)
+            return False
 
         try:
             self.session = requests.Session()

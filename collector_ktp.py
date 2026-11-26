@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 import requests
 
+from group_info import attach_teachers
+
 
 class KTPCollector:
     """Класс для сбора данных о КТП через dnevnik.mos.ru/ec/api"""
@@ -11,6 +13,7 @@ class KTPCollector:
         self.groups_cache = None
         self.class_names_map = {}  # {class_unit_id: "4-А"}
         self.ec_schedule_cache = {}
+        self.teacher_cache = {}  # {teacher_id: ФИО}
         self.log_callback = None
 
     def _log(self, text):
@@ -182,8 +185,41 @@ class KTPCollector:
             group['ec_field_name'] = activity.get('ec_field_name', '')
 
         self._log(f"[KTP] ✅ Всего групп: {len(all_groups)}")
+        if all_groups:
+            self._log("[KTP] ℹ️ Поля группы: "
+                      + ", ".join(sorted(map(str, all_groups[0].keys()))))
+        try:
+            found = attach_teachers(all_groups, self._fetch_teacher_list,
+                                    self.auth, self.teacher_cache)
+        except Exception as e:
+            found = 0
+            self._log(f"[KTP] ⚠️ Не удалось загрузить учителей: {e}")
+        self._log(f"[KTP] Учитель найден: {found} из {len(all_groups)}")
         self.groups_cache = all_groups
         return all_groups
+
+    def _fetch_teacher_list(self, url, params):
+        """Одна страница справочника учителей (для group_info)."""
+        success, result = self._fetch_raw(url, dict(params, page=1,
+                                                    per_page=100))
+        return self._extract_list(result) if success else []
+
+    def teacher_from_schedule(self, ec_group_id, academic_year_id=14):
+        """ФИО учителя по занятиям группы — если в самой группе его нет."""
+        items = self.get_ec_schedule_items(ec_group_id, academic_year_id)
+        try:
+            records = [dict(i) for i in items if isinstance(i, dict)]
+            attach_teachers(records, self._fetch_teacher_list, self.auth,
+                            self.teacher_cache)
+            names = []
+            for record in records:
+                for name in record.get("teacher_name", "").split(", "):
+                    if name and name not in names:
+                        names.append(name)
+            return ", ".join(names)
+        except Exception as e:
+            self._log(f"[KTP] ⚠️ Учитель группы {ec_group_id}: {e}")
+            return ""
 
     def get_ec_schedule_items(self, ec_group_id, academic_year_id=14):
         """Получение КТП для группы"""

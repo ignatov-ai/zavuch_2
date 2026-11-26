@@ -6,6 +6,8 @@ from PySide6.QtCore import *
 from PySide6.QtGui import *
 from ui.console import ConsoleWidget
 from workers import CheckJournalsThread
+import building_map
+from building_bar import BuildingBar
 
 
 # ============================================================
@@ -13,17 +15,17 @@ from workers import CheckJournalsThread
 # ============================================================
 TAB_WIDGET_STYLE = """
     QWidget {
-        font-size: 10pt;
+        font-size: 9pt;
         color: #1e293b;
     }
     QGroupBox {
-        font-size: 11pt;
+        font-size: 9.5pt;
         font-weight: 700;
         color: #1d4ed8;
         border: 1px solid #93c5fd;
-        border-radius: 10px;
-        margin-top: 12px;
-        padding: 18px 14px 14px 14px;
+        border-radius: 8px;
+        margin-top: 9px;
+        padding: 12px 10px 8px 10px;
         background: #ffffff;
     }
     QGroupBox::title {
@@ -32,7 +34,7 @@ TAB_WIDGET_STYLE = """
         padding: 0 6px;
     }
     QLineEdit {
-        min-height: 30px;
+        min-height: 24px;
         padding: 2px 8px;
         border: 1px solid #cbd5e1;
         border-radius: 5px;
@@ -47,7 +49,7 @@ TAB_WIDGET_STYLE = """
         color: #94a3b8;
     }
     QPushButton {
-        min-height: 30px;
+        min-height: 24px;
         padding: 4px 12px;
         border: 1px solid #cbd5e1;
         border-radius: 5px;
@@ -217,13 +219,13 @@ class CheckTab(QWidget):
 
     def initUI(self):
         layout = QVBoxLayout(self)
-        layout.setSpacing(12)
-        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setSpacing(7)
+        layout.setContentsMargins(10, 8, 10, 8)
 
         # === Заголовок вкладки ===
         title = QLabel("🔍  Проверка журналов")
         title.setStyleSheet(
-            "font-size: 16pt; font-weight: 700; color: #0f172a; padding: 2px 0 6px 0;"
+            "font-size: 13pt; font-weight: 700; color: #0f172a; padding: 2px 0 6px 0;"
         )
         layout.addWidget(title)
 
@@ -291,7 +293,7 @@ class CheckTab(QWidget):
         date_widget = QWidget()
         date_layout = QHBoxLayout(date_widget)
         date_layout.setContentsMargins(0, 0, 0, 0)
-        date_layout.setSpacing(10)
+        date_layout.setSpacing(6)
         date_layout.addWidget(QLabel("с:"))
         self.start_date_edit = DateEditWithButton("01.01.2026")
         self.start_date_edit.setEnabled(False)
@@ -338,13 +340,13 @@ class CheckTab(QWidget):
         self.journals_groupbox.setEnabled(False)
         self.journals_groupbox.setStyleSheet("""
             QGroupBox {
-                font-size: 11pt;
+                font-size: 9.5pt;
                 font-weight: 700;
                 color: #059669;
                 border: 1px solid #6ee7b7;
-                border-radius: 10px;
-                margin-top: 12px;
-                padding: 18px 14px 14px 14px;
+                border-radius: 8px;
+                margin-top: 9px;
+                padding: 12px 10px 8px 10px;
                 background: #ffffff;
             }
             QGroupBox::title {
@@ -370,6 +372,12 @@ class CheckTab(QWidget):
 
         # === Глобальные кнопки выбора ===
         global_buttons_layout = QHBoxLayout()
+        self.building_bar = BuildingBar(
+            auth_getter=lambda: getattr(self.main_window, 'auth', None))
+        self.building_bar.set_selected_provider(self._selected_class_names)
+        self.building_bar.toggled.connect(self._on_building_toggled)
+        self.building_bar.refreshed.connect(self._refresh_building_names)
+        global_buttons_layout.addWidget(self.building_bar)
         global_buttons_layout.addStretch()
 
         self.select_all_btn = QPushButton("✓  Выбрать все")
@@ -397,13 +405,13 @@ class CheckTab(QWidget):
         output_group = QGroupBox("📂  Результаты")
         output_group.setStyleSheet("""
             QGroupBox {
-                font-size: 11pt;
+                font-size: 9.5pt;
                 font-weight: 700;
                 color: #0369a1;
                 border: 1px solid #7dd3fc;
-                border-radius: 10px;
-                margin-top: 12px;
-                padding: 18px 14px 14px 14px;
+                border-radius: 8px;
+                margin-top: 9px;
+                padding: 12px 10px 8px 10px;
                 background: #ffffff;
             }
             QGroupBox::title {
@@ -431,7 +439,7 @@ class CheckTab(QWidget):
         self.start_check_btn.setMinimumHeight(46)
         self.start_check_btn.setEnabled(False)
         self.start_check_btn.setStyleSheet(PRIMARY_BTN_STYLE + """
-            QPushButton { font-size: 12pt; }
+            QPushButton { font-size: 10.5pt; }
         """)
         self.start_check_btn.clicked.connect(self.start_check)
         layout.addWidget(self.start_check_btn)
@@ -442,7 +450,7 @@ class CheckTab(QWidget):
             self.console.setStyleSheet("""
                 QPlainTextEdit, QTextEdit {
                     font-family: Consolas, "Courier New", monospace;
-                    font-size: 9.5pt;
+                    font-size: 9pt;
                     background-color: #0f172a;
                     color: #e2e8f0;
                     border: 1px solid #334155;
@@ -549,7 +557,7 @@ class CheckTab(QWidget):
             color = level_colors.get(level, "#1d4ed8")
             level_label = QLabel(f"📌  Параллель {level}-х классов")
             level_label.setStyleSheet(
-                f"font-size: 11pt; font-weight: 700; color: {color}; "
+                f"font-size: 9.5pt; font-weight: 700; color: {color}; "
                 f"padding: 8px 4px 2px 4px;"
             )
             self.journals_layout.addWidget(level_label)
@@ -577,6 +585,40 @@ class CheckTab(QWidget):
                 grid_layout.addWidget(checkbox, row, col)
 
             self.journals_layout.addWidget(grid_widget)
+
+        self._refresh_building_names()
+
+    # ---------- корпуса ----------
+    def _all_journal_checkboxes(self):
+        out = []
+        for i in range(self.journals_layout.count()):
+            widget = self.journals_layout.itemAt(i).widget()
+            if widget and isinstance(widget, QWidget):
+                for child in widget.children():
+                    if isinstance(child, QGridLayout):
+                        for j in range(child.count()):
+                            item = child.itemAt(j)
+                            if (item and item.widget()
+                                    and isinstance(item.widget(), QCheckBox)
+                                    and hasattr(item.widget(), 'journal')):
+                                out.append(item.widget())
+        return out
+
+    def _selected_class_names(self):
+        return {cb.journal['class_name']
+                for cb in self._all_journal_checkboxes() if cb.isChecked()}
+
+    def _refresh_building_names(self):
+        names = [j['class_name']
+                 for lst in self.journals_by_level.values() for j in lst]
+        self.building_bar.set_names(names)
+
+    def _on_building_toggled(self, code, select, names):
+        wanted = {building_map.norm(n) for n in names}
+        for cb in self._all_journal_checkboxes():
+            if building_map.norm(cb.journal['class_name']) in wanted:
+                cb.setChecked(select)
+        self.update_start_button()
 
     def select_all_journals(self):
         for i in range(self.journals_layout.count()):
@@ -623,6 +665,8 @@ class CheckTab(QWidget):
         has_journals = bool(self.journals_by_level)
         enabled = has_output_folder and has_selected and has_journals
         self.start_check_btn.setEnabled(enabled)
+        if hasattr(self, 'building_bar'):
+            self.building_bar.sync()
 
     def append_to_console(self, text):
         self.console.append_text(text)

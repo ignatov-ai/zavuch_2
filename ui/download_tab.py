@@ -8,6 +8,7 @@ from PySide6.QtWidgets import *
 from PySide6.QtCore import *
 from PySide6.QtGui import *
 from ui.console import ConsoleWidget
+from ui.class_picker import ClassPicker, buildings_summary
 from workers import ClassesThread, DownloadThread
 
 
@@ -16,17 +17,17 @@ from workers import ClassesThread, DownloadThread
 # ============================================================
 TAB_STYLE = """
     QWidget {
-        font-size: 10pt;
+        font-size: 9pt;
         color: #1e293b;
     }
     QGroupBox {
-        font-size: 11pt;
+        font-size: 9.5pt;
         font-weight: 700;
         color: #0369a1;
         border: 1px solid #7dd3fc;
-        border-radius: 10px;
-        margin-top: 12px;
-        padding: 18px 14px 14px 14px;
+        border-radius: 8px;
+        margin-top: 9px;
+        padding: 12px 10px 8px 10px;
         background: #ffffff;
     }
     QGroupBox::title {
@@ -35,7 +36,7 @@ TAB_STYLE = """
         padding: 0 6px;
     }
     QLineEdit {
-        min-height: 30px;
+        min-height: 24px;
         padding: 2px 8px;
         border: 1px solid #cbd5e1;
         border-radius: 5px;
@@ -47,7 +48,7 @@ TAB_STYLE = """
         color: #94a3b8;
     }
     QPushButton {
-        min-height: 30px;
+        min-height: 24px;
         padding: 4px 12px;
         border: 1px solid #cbd5e1;
         border-radius: 5px;
@@ -106,13 +107,13 @@ class DownloadTab(QWidget):
 
     def initUI(self):
         main_layout = QVBoxLayout(self)
-        main_layout.setSpacing(12)
-        main_layout.setContentsMargins(16, 14, 16, 14)
+        main_layout.setSpacing(7)
+        main_layout.setContentsMargins(10, 8, 10, 8)
 
         # === Заголовок ===
         title = QLabel("📥  Скачивание журналов")
         title.setStyleSheet(
-            "font-size: 16pt; font-weight: 700; color: #0f172a; padding: 2px 0 6px 0;"
+            "font-size: 13pt; font-weight: 700; color: #0f172a; padding: 2px 0 6px 0;"
         )
         main_layout.addWidget(title)
 
@@ -128,7 +129,7 @@ class DownloadTab(QWidget):
         top_btn_layout.addStretch()
         self.get_classes_btn = QPushButton("📋  Получить список классов")
         self.get_classes_btn.setEnabled(False)
-        self.get_classes_btn.setMinimumHeight(38)
+        self.get_classes_btn.setMinimumHeight(30)
         self.get_classes_btn.setMaximumWidth(260)
         self.get_classes_btn.setStyleSheet("""
             QPushButton {
@@ -136,7 +137,7 @@ class DownloadTab(QWidget):
                 color: #0369a1;
                 border: 1px solid #7dd3fc;
                 font-weight: 600;
-                font-size: 10.5pt;
+                font-size: 9.5pt;
             }
             QPushButton:hover { background: #bae6fd; }
             QPushButton:disabled {
@@ -155,13 +156,13 @@ class DownloadTab(QWidget):
         self.classes_groupbox.setEnabled(False)
         self.classes_groupbox.setStyleSheet("""
             QGroupBox {
-                font-size: 11pt;
+                font-size: 9.5pt;
                 font-weight: 700;
                 color: #0369a1;
                 border: 1px solid #7dd3fc;
-                border-radius: 10px;
-                margin-top: 12px;
-                padding: 18px 14px 14px 14px;
+                border-radius: 8px;
+                margin-top: 9px;
+                padding: 12px 10px 8px 10px;
                 background: #ffffff;
             }
             QGroupBox::title {
@@ -171,18 +172,17 @@ class DownloadTab(QWidget):
             }
         """)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setMinimumHeight(220)
-        self.classes_widget = QWidget()
-        self.classes_layout = QVBoxLayout(self.classes_widget)
-        self.classes_layout.setSpacing(10)
-        self.classes_layout.setContentsMargins(10, 10, 10, 10)
-        self.classes_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-        scroll.setWidget(self.classes_widget)
+        self.class_picker = ClassPicker(
+            label_fn=lambda c: (
+                f"{c['name']}"
+                + (f" ({c['building_code']})" if c.get("building_code") else "")
+                + f" · {c.get('student_count', 0)} уч."),
+            cell_w=160, min_h=200)
+        self.class_picker.changed.connect(self._update_download_button)
 
         gb_layout = QVBoxLayout(self.classes_groupbox)
-        gb_layout.addWidget(scroll)
+        gb_layout.setContentsMargins(6, 4, 6, 6)
+        gb_layout.addWidget(self.class_picker)
         main_layout.addWidget(self.classes_groupbox, 1)
 
         # === Папка сохранения ===
@@ -197,11 +197,11 @@ class DownloadTab(QWidget):
             }
         """)
         folder_layout = QHBoxLayout(folder_panel)
-        folder_layout.setContentsMargins(12, 8, 12, 8)
-        folder_layout.setSpacing(10)
+        folder_layout.setContentsMargins(8, 6, 8, 6)
+        folder_layout.setSpacing(6)
 
         icon_label = QLabel("📁")
-        icon_label.setStyleSheet("font-size: 14pt;")
+        icon_label.setStyleSheet("font-size: 12pt;")
         folder_layout.addWidget(icon_label, 0, Qt.AlignmentFlag.AlignCenter)
 
         self.folder_edit = QLineEdit()
@@ -232,10 +232,10 @@ class DownloadTab(QWidget):
         dl_layout.addStretch()
         self.download_btn = QPushButton("⬇️  Скачать выбранные классы")
         self.download_btn.setEnabled(False)
-        self.download_btn.setMinimumHeight(44)
+        self.download_btn.setMinimumHeight(32)
         self.download_btn.setMaximumWidth(300)
         self.download_btn.setStyleSheet(
-            PRIMARY_BTN + "QPushButton { font-size: 11.5pt; }"
+            PRIMARY_BTN + "QPushButton { font-size: 10pt; }"
         )
         self.download_btn.clicked.connect(self.download_classes)
         dl_layout.addWidget(self.download_btn)
@@ -278,7 +278,6 @@ class DownloadTab(QWidget):
             return
         self.get_classes_btn.setEnabled(False)
         self.get_classes_btn.setText("⏳  Загрузка...")
-        self.class_checkboxes = []
         self.classes_thread = ClassesThread(self.auth)
         self.classes_thread.finished.connect(self.classes_received)
         self.classes_thread.start()
@@ -294,99 +293,12 @@ class DownloadTab(QWidget):
         self.classes_groupbox.setEnabled(True)
 
     def display_classes(self):
-        for i in reversed(range(self.classes_layout.count())):
-            w = self.classes_layout.itemAt(i).widget()
-            if w:
-                w.deleteLater()
-        self.class_checkboxes = []
-
-        classes_by_level = defaultdict(list)
-        for class_info in self.classes_list:
-            classes_by_level[class_info["level"]].append(class_info)
-
-        # Цвета параллелей
-        level_colors = {
-            1: "#1d4ed8", 2: "#1d4ed8", 3: "#1d4ed8", 4: "#1d4ed8",
-            5: "#7c3aed", 6: "#7c3aed", 7: "#7c3aed", 8: "#7c3aed", 9: "#7c3aed",
-            10: "#059669", 11: "#059669",
-        }
-
-        for level in sorted(classes_by_level.keys()):
-            color = level_colors.get(level, "#0369a1")
-
-            # Заголовок параллели + кнопки
-            header = QWidget()
-            hl = QHBoxLayout(header)
-            hl.setContentsMargins(4, 4, 4, 2)
-            lbl = QLabel(f"📌  Параллель {level}-х классов")
-            lbl.setStyleSheet(
-                f"font-size: 11pt; font-weight: 700; color: {color};"
-            )
-            hl.addWidget(lbl)
-            hl.addStretch()
-
-            sel_btn = QPushButton("✓  Выбрать все")
-            sel_btn.setMaximumWidth(120)
-            sel_btn.setMinimumHeight(26)
-            sel_btn.setStyleSheet("""
-                QPushButton {
-                    background: #e0f2fe; color: #0369a1;
-                    border: 1px solid #7dd3fc; font-weight: 600;
-                    font-size: 9pt;
-                }
-                QPushButton:hover { background: #bae6fd; }
-            """)
-            sel_btn.clicked.connect(
-                lambda _, l=level: self.select_all_in_level(l, True)
-            )
-            hl.addWidget(sel_btn)
-
-            desel_btn = QPushButton("✗  Снять все")
-            desel_btn.setMaximumWidth(120)
-            desel_btn.setMinimumHeight(26)
-            desel_btn.clicked.connect(
-                lambda _, l=level: self.select_all_in_level(l, False)
-            )
-            hl.addWidget(desel_btn)
-
-            self.classes_layout.addWidget(header)
-
-            # Сетка чекбоксов
-            grid_w = QWidget()
-            grid = QGridLayout(grid_w)
-            grid.setContentsMargins(20, 5, 5, 10)
-            grid.setHorizontalSpacing(30)
-            grid.setVerticalSpacing(8)
-
-            sorted_classes = sorted(
-                classes_by_level[level], key=lambda x: x["name"]
-            )
-            cols = 3
-            for idx, ci in enumerate(sorted_classes):
-                row = idx // cols
-                col = idx % cols
-                cb = QCheckBox(f"{ci['name']}  ({ci['student_count']} уч.)")
-                cb.class_id = ci["id"]
-                cb.class_name = ci["name"]
-                cb.class_level = level
-                cb.stateChanged.connect(self._update_download_button)
-                cb.setStyleSheet("""
-                    QCheckBox { spacing: 7px; padding: 3px 4px; }
-                    QCheckBox::indicator { width: 17px; height: 17px; }
-                    QCheckBox:hover { color: #0369a1; }
-                """)
-                self.class_checkboxes.append(cb)
-                grid.addWidget(cb, row, col)
-
-            self.classes_layout.addWidget(grid_w)
-
-        self.classes_layout.addStretch()
-        self._update_download_button()
-
-    def select_all_in_level(self, level, select):
-        for cb in self.class_checkboxes:
-            if cb.class_level == level:
-                cb.setChecked(select)
+        self.class_picker.set_classes(self.classes_list)
+        self.console.append_text(
+            f"Классов: {len(self.classes_list)} "
+            f"(НДО: {self.class_picker.ndo_count()}; "
+            f"показ НДО — галочка над списком)")
+        self.console.append_text("🏫 " + buildings_summary(self.classes_list))
 
     # ------------------------------------------------------------------
     # Папка / кнопка
@@ -402,7 +314,7 @@ class DownloadTab(QWidget):
 
     def _update_download_button(self):
         has_folder = bool(self.selected_folder)
-        has_selected = any(cb.isChecked() for cb in self.class_checkboxes)
+        has_selected = bool(self.class_picker.checked_classes())
         self.download_btn.setEnabled(
             has_folder and has_selected and self.auth is not None
         )
@@ -416,13 +328,12 @@ class DownloadTab(QWidget):
             return
 
         selected_by_level = defaultdict(list)
-        for checkbox in self.class_checkboxes:
-            if checkbox.isChecked():
-                selected_by_level[checkbox.class_level].append({
-                    "id": checkbox.class_id,
-                    "name": checkbox.class_name,
-                    "level": checkbox.class_level,
-                })
+        for ci in self.class_picker.checked_classes():
+            selected_by_level[ci["level"]].append({
+                "id": ci["id"],
+                "name": ci["name"],
+                "level": ci["level"],
+            })
 
         total_selected = sum(len(v) for v in selected_by_level.values())
         if total_selected == 0:

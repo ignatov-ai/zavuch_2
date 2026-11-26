@@ -4,6 +4,7 @@
 • Статус авторизации
 • Учебный год
 • Учебный план и пороги проблемности
+• Правила выставления итоговых отметок
 • Экспорт / импорт сессий (ЭЖД и ПДОУ)
 """
 import json
@@ -20,6 +21,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QFont, QColor, QTextCursor
 
 # ==== ПАПКА ====
+from grade_rules import GradeRules
 from paths import (
     SESSIONS_DIR,
     EJD_FILES,
@@ -619,9 +621,120 @@ class SettingsTab(QWidget):
 
         main_layout.addWidget(curriculum_group)
 
+        main_layout.addWidget(self._create_grade_rules_group())
+
         main_layout.addStretch()
         self.update_year_display()
         self.setStyleSheet(TAB_STYLE)
+
+    # ================================================================
+    # ПРАВИЛА ИТОГОВЫХ ОТМЕТОК
+    # ================================================================
+    def _create_grade_rules_group(self):
+        group = QGroupBox("📏  Выставление итоговых отметок по среднему баллу")
+        group.setStyleSheet("""
+            QGroupBox {
+                font-size: 11pt; font-weight: 700;
+                color: #b45309;
+                border: 1px solid #fcd34d;
+                border-radius: 10px;
+                margin-top: 12px;
+                padding: 18px 14px 14px 14px;
+                background: #ffffff;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 12px; padding: 0 6px;
+            }
+        """)
+        grid = QGridLayout(group)
+        grid.setVerticalSpacing(8)
+        grid.setHorizontalSpacing(12)
+
+        for col, mark in enumerate(("3", "4", "5"), start=1):
+            grid.addWidget(QLabel(f"«{mark}» — от (включительно)"), 0, col)
+
+        self.grade_spins = {}
+        self.grade_texts = {}
+        defaults = GradeRules()
+        for row, (key, caption) in enumerate((
+                ("period", "За триместр / полугодие:"),
+                ("year", "Годовая:"))):
+            line = 1 + row * 2
+            grid.addWidget(QLabel(caption), line, 0)
+            spins = []
+            for col, value in enumerate(getattr(defaults, key), start=1):
+                spin = QDoubleSpinBox()
+                spin.setRange(2.0, 5.0)
+                spin.setDecimals(2)
+                spin.setSingleStep(0.05)
+                spin.setMaximumWidth(120)
+                spin.setValue(value)
+                spin.setKeyboardTracking(False)
+                spin.valueChanged.connect(self._on_grade_rules_changed)
+                grid.addWidget(spin, line, col)
+                spins.append(spin)
+            self.grade_spins[key] = spins
+            text = QLabel("")
+            text.setWordWrap(True)
+            text.setStyleSheet("color: #475569; font-weight: 400;")
+            grid.addWidget(text, line + 1, 0, 1, 5)
+            self.grade_texts[key] = text
+        grid.setColumnStretch(4, 1)
+
+        reset = QPushButton("Вернуть по умолчанию")
+        reset.clicked.connect(self._reset_grade_rules)
+        grid.addWidget(reset, 5, 0)
+
+        hint = QLabel(
+            "ℹ️  Верхняя граница каждой отметки — нижняя граница следующей "
+            "(не включительно). Если средний балл ниже границы «3», отметки "
+            "«3», «4» и «5» считаются несоответствием. Годовая считается по "
+            "среднему из отметок за периоды и ГПА."
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet(
+            "color: #475569; background-color: #f8fafc;"
+            "border: 1px solid #e2e8f0; padding: 8px 10px;"
+            "border-radius: 6px; font-size: 9pt; font-weight: 400;")
+        grid.addWidget(hint, 6, 0, 1, 5)
+
+        self._grade_rules = defaults.to_dict()
+        self._show_grade_rules()
+        return group
+
+    def _show_grade_rules(self):
+        """Подписи под полями; неверный порядок границ не сохраняется."""
+        for key, spins in self.grade_spins.items():
+            values = [round(s.value(), 2) for s in spins]
+            label = self.grade_texts[key]
+            if values[0] < values[1] < values[2]:
+                self._grade_rules[key] = dict(zip(("3", "4", "5"), values))
+                label.setText(GradeRules.describe(values))
+                label.setStyleSheet("color: #475569; font-weight: 400;")
+            else:
+                saved = tuple(self._grade_rules[key].values())
+                label.setText(
+                    "⚠️ Границы должны возрастать: «3» < «4» < «5». "
+                    "Пока действуют прежние: " + GradeRules.describe(saved))
+                label.setStyleSheet("color: #b91c1c; font-weight: 600;")
+
+    def _set_grade_rules(self, rules):
+        for key, spins in self.grade_spins.items():
+            for spin, value in zip(spins, getattr(rules, key)):
+                spin.blockSignals(True)
+                spin.setValue(value)
+                spin.blockSignals(False)
+        self._grade_rules = rules.to_dict()
+        self._show_grade_rules()
+
+    def _on_grade_rules_changed(self, *_):
+        self._show_grade_rules()
+        self.save_settings()
+
+    def _reset_grade_rules(self):
+        self._set_grade_rules(GradeRules())
+        self.save_settings()
 
     # ================================================================
     # АВТОРИЗАЦИЯ
@@ -904,6 +1017,7 @@ class SettingsTab(QWidget):
                     self.threshold_accumulation_spin.value(),
                 'threshold_avg_mark':
                     self.threshold_avg_spin.value(),
+                'grade_rules': self._grade_rules,
             }
             with open(self.get_settings_file(), 'w', encoding='utf-8') as f:
                 json.dump(settings, f, ensure_ascii=False, indent=2)
@@ -937,6 +1051,8 @@ class SettingsTab(QWidget):
             avg = settings.get('threshold_avg_mark')
             if avg is not None:
                 self.threshold_avg_spin.setValue(float(avg))
+
+            self._set_grade_rules(GradeRules(settings.get('grade_rules')))
         except Exception as e:
             print(f"Ошибка загрузки настроек: {e}")
         finally:

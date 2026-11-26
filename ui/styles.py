@@ -91,23 +91,23 @@ ROW_COLORS = {
 # Базовый стиль вкладок
 # ============================================================
 TAB_STYLE = f"""
-    QWidget {{ font-size: 10pt; color: {C.SLATE_800}; }}
+    QWidget {{ font-size: 9pt; color: {C.SLATE_800}; }}
     QGroupBox {{
-        font-size: 11pt; font-weight: 700;
+        font-size: 9pt; font-weight: 700;
         border: 1px solid {C.SLATE_300};
-        border-radius: 10px; margin-top: 12px;
-        padding: 18px 14px 14px 14px; background: #ffffff;
+        border-radius: 7px; margin-top: 8px;
+        padding: 10px 8px 6px 8px; background: #ffffff;
     }}
     QGroupBox::title {{ subcontrol-origin: margin; left: 12px; padding: 0 6px; }}
     QLineEdit {{
-        min-height: 30px; padding: 2px 8px;
+        min-height: 22px; padding: 1px 6px;
         border: 1px solid {C.SLATE_300}; border-radius: 5px;
         background: #ffffff; color: {C.SLATE_800};
     }}
     QLineEdit:focus {{ border: 1px solid {C.BLUE_500}; }}
     QLineEdit:disabled {{ background: {C.SLATE_100}; color: {C.SLATE_400}; }}
     QPushButton {{
-        min-height: 30px; padding: 4px 12px;
+        min-height: 22px; padding: 3px 10px;
         border: 1px solid {C.SLATE_300}; border-radius: 5px;
         background: {C.SLATE_50}; color: {C.SLATE_800}; font-weight: 500;
     }}
@@ -118,7 +118,7 @@ TAB_STYLE = f"""
         border-color: {C.SLATE_200};
     }}
     QComboBox, QSpinBox, QDoubleSpinBox, QDateEdit {{
-        min-height: 30px; padding: 2px 8px;
+        min-height: 22px; padding: 1px 6px;
         border: 1px solid {C.SLATE_300}; border-radius: 5px; background: #ffffff;
     }}
     QCheckBox {{ color: {C.SLATE_700}; spacing: 6px; }}
@@ -130,14 +130,14 @@ TAB_STYLE = f"""
         border: 1px solid {C.SLATE_200}; border-radius: 6px;
         gridline-color: {C.SLATE_200}; alternate-background-color: {C.SLATE_50};
     }}
-    QTableWidget::item {{ padding: 3px 6px; }}
+    QTableWidget::item {{ padding: 2px 5px; }}
     QHeaderView::section {{
-        background: {C.SLATE_100}; color: {C.SLATE_800}; padding: 5px;
+        background: {C.SLATE_100}; color: {C.SLATE_800}; padding: 3px 5px;
         border: none; border-right: 1px solid {C.SLATE_200};
         border-bottom: 1px solid {C.SLATE_200}; font-weight: 600;
     }}
     QProgressBar {{
-        min-height: 22px; border: 1px solid {C.SLATE_300}; border-radius: 6px;
+        min-height: 16px; border: 1px solid {C.SLATE_300}; border-radius: 6px;
         background: {C.SLATE_50}; text-align: center;
         color: {C.SLATE_800}; font-weight: 600;
     }}
@@ -204,9 +204,9 @@ GHOST_SKY_BTN   = _ghost(C.SKY_100,    C.SKY_700,    C.SKY_200,    C.SKY_200)
 def groupbox_style(color, border):
     return f"""
         QGroupBox {{
-            font-size: 11pt; font-weight: 700; color: {color};
-            border: 1px solid {border}; border-radius: 10px;
-            margin-top: 12px; padding: 18px 14px 14px 14px; background: #ffffff;
+            font-size: 9.5pt; font-weight: 700; color: {color};
+            border: 1px solid {border}; border-radius: 8px;
+            margin-top: 8px; padding: 10px 8px 6px 8px; background: #ffffff;
         }}
         QGroupBox::title {{ subcontrol-origin: margin; left: 12px; padding: 0 6px; }}
     """
@@ -227,7 +227,7 @@ GROUPBOX_FILTER  = groupbox_style(C.SKY_700,    C.SKY_300)
 # ============================================================
 def pill_style(color, bg, border):
     return (f"color: {color}; background: {bg}; border: 1px solid {border}; "
-            f"border-radius: 6px; padding: 7px 10px; font-weight: 600;")
+            f"border-radius: 6px; padding: 4px 8px; font-weight: 600;")
 
 PILL_OK      = pill_style(C.GREEN_800,  C.GREEN_50,  C.GREEN_200)
 PILL_ERROR   = pill_style(C.RED_800,    C.RED_50,    C.RED_200)
@@ -243,7 +243,7 @@ PILL_TEAL    = pill_style(C.TEAL_800,   C.TEAL_50,   C.TEAL_200)
 CONSOLE_STYLE = f"""
     QPlainTextEdit, QTextEdit {{
         font-family: Consolas, "Courier New", monospace;
-        font-size: 9.5pt;
+        font-size: 9pt;
         background-color: {C.SLATE_900}; color: {C.SLATE_200};
         border: 1px solid {C.SLATE_700}; border-radius: 6px; padding: 6px;
         selection-background-color: {C.BLUE_800}; selection-color: #ffffff;
@@ -254,11 +254,11 @@ CONSOLE_STYLE = f"""
 # ============================================================
 # Фабрики UI
 # ============================================================
-def make_title(text, size_pt=16, color=C.SLATE_900):
+def make_title(text, size_pt=12.5, color=C.SLATE_900):
     lbl = QLabel(text)
     lbl.setStyleSheet(
         f"font-size: {size_pt}pt; font-weight: 700; "
-        f"color: {color}; padding: 2px 0 6px 0;"
+        f"color: {color}; padding: 0 0 2px 0;"
     )
     return lbl
 
@@ -266,7 +266,7 @@ def make_title(text, size_pt=16, color=C.SLATE_900):
 def make_subtitle(text):
     lbl = QLabel(text)
     lbl.setWordWrap(True)
-    lbl.setStyleSheet(f"color: {C.SLATE_500}; margin-bottom: 4px;")
+    lbl.setStyleSheet(f"color: {C.SLATE_500}; margin-bottom: 2px; font-size: 8.5pt;")
     return lbl
 
 
@@ -275,7 +275,7 @@ def make_hint(text, color=C.SLATE_600, bg=C.SLATE_50, border=C.SLATE_200):
     lbl.setWordWrap(True)
     lbl.setStyleSheet(
         f"color: {color}; background-color: {bg}; border: 1px solid {border}; "
-        f"padding: 10px; border-radius: 6px; font-size: 9.5pt;"
+        f"padding: 6px 8px; border-radius: 6px; font-size: 9pt;"
     )
     return lbl
 
@@ -338,7 +338,7 @@ class CollapsibleGroupBox(QWidget):
 
         self._header_btn = QToolButton()
         self._header_btn.setToolButtonStyle(
-            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+            Qt.ToolButtonStyle.ToolButtonTextOnly
         )
         self._header_btn.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
@@ -350,8 +350,8 @@ class CollapsibleGroupBox(QWidget):
         self._header_btn.setStyleSheet(f"""
             QToolButton {{
                 border: 1px solid {accent_border}; border-radius: 8px;
-                background-color: {accent_bg}; padding: 9px 14px;
-                font-weight: 700; font-size: 11pt; color: {accent_dark};
+                background-color: {accent_bg}; padding: 5px 10px;
+                font-weight: 700; font-size: 9.5pt; color: {accent_dark};
                 text-align: left;
             }}
             QToolButton:hover {{ background-color: {accent_hover}; color: {accent_color}; }}
@@ -372,7 +372,7 @@ class CollapsibleGroupBox(QWidget):
             }}
         """)
         self._content_layout = QVBoxLayout(self._content)
-        self._content_layout.setContentsMargins(14, 12, 14, 14)
+        self._content_layout.setContentsMargins(10, 8, 10, 8)
         self._content_layout.setSpacing(8)
         main_layout.addWidget(self._content)
 

@@ -1,592 +1,538 @@
 # -*- coding: utf-8 -*-
 """
-Вкладка «Проверка итогов (5-11) Online».
-Данные тянутся из API dnevnik.mos.ru без скачивания Excel-журналов.
+Вкладка «🎯 Итоги онлайн» (5–11 классы).
+
+Классы выбираются так же, как в проверке журналов: по отдельности, всей
+параллелью или корпусом. По каждому ученику и предмету показываются средние
+баллы за периоды и отметки, выставленные в ЭЖД; отметка, не соответствующая
+среднему баллу по положению (границы — на вкладке «Настройки»), выделяется
+красным. Невыставленная отметка — прочерк на светло-красном фоне.
+Расчёты — в final_results.py и grade_rules.py, запросы — в school_api.py.
 """
-from collections import defaultdict
-from datetime import datetime
 import os
-from PySide6.QtWidgets import *
-from PySide6.QtCore import *
-from PySide6.QtGui import *
+from datetime import datetime
+
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QFileDialog, QGridLayout, QHBoxLayout, QLabel,
+    QLineEdit, QMessageBox, QProgressBar, QPushButton, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
+)
+from PySide6.QtCore import QThread, QTimer, Qt, Signal
+from PySide6.QtGui import QColor
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+import building_map
+import final_results
+from grade_rules import current_rules
+from school_api import SchoolApi
+from ui.check_journals_online_tab import (
+    CollapsibleSection, OnlineClassesLoadThread,
+)
+from ui.class_picker import ClassPicker, buildings_summary
 
-# Маппинги периодов аттестации
-PERIOD_MAPPING_TRIMESTERS = {83558: 'Т1', 83559: 'Т2', 83560: 'Т3'}
-PERIOD_MAPPING_SEMESTERS = {83561: 'П1', 83562: 'П2'}
+# цвета статусов: (фон, текст)
+STATUS_COLORS = {
+    "mismatch": ("FECACA", "991B1B"),
+    "match": ("D1FAE5", "065F46"),
+    "debt": ("FED7AA", "7C2D12"),
+    "npa": ("FED7AA", "7C2D12"),
+    "not_set": ("FEF08A", "854D0E"),
+    "missing_gpa": ("FEF08A", "854D0E"),
+    "no_year": ("FEF08A", "854D0E"),
+    "missing_data": ("E2E8F0", "1E293B"),
+}
+RED_MARK = "FF9E9E"      # отметка не соответствует положению
+RED_AVG = "FEE2E2"       # средний балл рядом с ней
+MISSING = "FFD6D6"       # отметка не выставлена
 
-
-# ============================================================
-# Единый стиль (зелёный акцент — «online»)
-# ============================================================
 TAB_STYLE = """
-    QWidget {
-        font-size: 10pt;
-        color: #1e293b;
-    }
-    QGroupBox {
-        font-size: 11pt;
-        font-weight: 700;
-        color: #059669;
-        border: 1px solid #6ee7b7;
-        border-radius: 10px;
-        margin-top: 12px;
-        padding: 18px 14px 14px 14px;
-        background: #ffffff;
-    }
-    QGroupBox::title {
-        subcontrol-origin: margin;
-        left: 12px;
-        padding: 0 6px;
-    }
-    QLineEdit {
-        min-height: 30px;
-        padding: 2px 8px;
-        border: 1px solid #cbd5e1;
-        border-radius: 5px;
-        background: #ffffff;
+    QWidget { font-size: 9pt; color: #1e293b; }
+    QLineEdit, QComboBox {
+        min-height: 24px; padding: 2px 8px;
+        border: 1px solid #cbd5e1; border-radius: 5px; background: #ffffff;
     }
     QLineEdit:focus { border: 1px solid #059669; }
     QPushButton {
-        min-height: 30px;
-        padding: 4px 12px;
-        border: 1px solid #cbd5e1;
-        border-radius: 5px;
-        background: #f8fafc;
-        color: #1e293b;
-        font-weight: 500;
+        min-height: 24px; padding: 4px 12px;
+        border: 1px solid #cbd5e1; border-radius: 5px;
+        background: #f8fafc; color: #1e293b; font-weight: 500;
     }
     QPushButton:hover { background: #e2e8f0; }
     QPushButton:disabled {
-        background: #f1f5f9;
-        color: #94a3b8;
-        border-color: #e2e8f0;
-    }
-    QComboBox {
-        min-height: 30px;
-        padding: 2px 8px;
-        border: 1px solid #cbd5e1;
-        border-radius: 5px;
-        background: #ffffff;
+        background: #f1f5f9; color: #94a3b8; border-color: #e2e8f0;
     }
     QTableWidget {
-        border: 1px solid #e2e8f0;
-        border-radius: 6px;
-        gridline-color: #e2e8f0;
-        alternate-background-color: #f8fafc;
+        border: 1px solid #e2e8f0; border-radius: 6px;
+        gridline-color: #e2e8f0; alternate-background-color: #f8fafc;
     }
     QTableWidget::item { padding: 3px 6px; }
     QHeaderView::section {
-        background: #f1f5f9;
-        color: #1e293b;
-        padding: 5px;
-        border: none;
-        border-right: 1px solid #e2e8f0;
-        border-bottom: 1px solid #e2e8f0;
+        background: #f1f5f9; color: #1e293b; padding: 5px; border: none;
+        border-right: 1px solid #e2e8f0; border-bottom: 1px solid #e2e8f0;
         font-weight: 600;
     }
     QProgressBar {
-        min-height: 22px;
-        border: 1px solid #cbd5e1;
-        border-radius: 6px;
-        background: #f8fafc;
-        text-align: center;
-        color: #1e293b;
-        font-weight: 600;
+        min-height: 18px; border: 1px solid #cbd5e1; border-radius: 6px;
+        background: #f8fafc; text-align: center; font-weight: 600;
     }
-    QProgressBar::chunk {
-        background-color: #059669;
-        border-radius: 5px;
-    }
+    QProgressBar::chunk { background-color: #059669; border-radius: 5px; }
 """
 
-PRIMARY_BTN = """
-    QPushButton {
-        background-color: #059669;
-        color: #ffffff;
-        font-weight: 700;
-        border: none;
-        border-radius: 7px;
-    }
-    QPushButton:hover { background-color: #047857; }
-    QPushButton:pressed { background-color: #065f46; }
-    QPushButton:disabled {
-        background-color: #cbd5e1;
-        color: #64748b;
-    }
-"""
 
-SUCCESS_BTN = """
-    QPushButton {
-        background-color: #0284c7;
-        color: #ffffff;
-        font-weight: 600;
-        border: none;
-        border-radius: 6px;
-    }
-    QPushButton:hover { background-color: #0369a1; }
-    QPushButton:disabled {
-        background-color: #cbd5e1;
-        color: #64748b;
-    }
-"""
+def _button_style(bg, hover, text="#ffffff"):
+    return f"""
+        QPushButton {{
+            background-color: {bg}; color: {text};
+            font-weight: 700; border: none; border-radius: 7px;
+        }}
+        QPushButton:hover {{ background-color: {hover}; }}
+        QPushButton:disabled {{ background-color: #cbd5e1; color: #64748b; }}
+    """
+
+
+class SortItem(QTableWidgetItem):
+    """Ячейка, которая сортируется по ключу: числа — как числа."""
+
+    def __init__(self, text, key):
+        super().__init__(text)
+        self.sort_key = key
+
+    def __lt__(self, other):
+        return self.sort_key < getattr(other, "sort_key", self.sort_key)
+
+
+def _number_key(value):
+    return -1.0 if value is None else float(value)
+
+
+def _class_key(name):
+    """«2-А» раньше «10-А»."""
+    digits = "".join(ch for ch in str(name).split("-")[0] if ch.isdigit())
+    return (int(digits or 0), str(name))
 
 
 # ============================================================
-# Поток: загрузка групп параллели
+# Таблица: колонки и значения (общие для экрана и Excel)
 # ============================================================
-class OnlineGroupsLoadThread(QThread):
-    finished = Signal(list)
-    error = Signal(str)
+def table_columns(rows):
+    """[(заголовок, вид, период)] — только те периоды, что есть в строках."""
+    present = {key for row in rows for key in row["periods"]}
+    columns = [("Класс", "class", None), ("Ученик", "student", None),
+               ("Предмет", "subject", None), ("Учитель", "teacher", None)]
+    for key in final_results.ALL_PERIODS:
+        if key in present:
+            columns.append((f"ср. {key}", "avg", key))
+            columns.append((key, "mark", key))
+    columns += [("ГПА", "gpa", None), ("ср. балл", "calculated", None),
+                ("ГОД должно", "expected_year", None),
+                ("ГОД выст.", "year", None), ("Статус", "status", None),
+                ("Замечания", "comment", None)]
+    return columns
+
+
+def cell_info(row, kind, key):
+    """Содержимое ячейки: (текст, ключ сортировки, цвет фона, подсказка)."""
+    if kind in ("avg", "mark"):
+        period = row["periods"].get(key)
+        if period is None:                       # у этого класса другие периоды
+            return "", _number_key(None), None, ""
+        bad = period["mismatch"]
+        if kind == "avg":
+            value = period["avg"]
+            text = "-" if value is None else f"{value:.2f}"
+            tip = f"Отметок за период: {period['count']}"
+            return text, _number_key(value), RED_AVG if bad else None, tip
+        tip = ""
+        if bad:
+            should = period["expected"] or "ниже «3»"
+            tip = (f"Средний балл {period['avg']:.2f}: по положению "
+                   f"{should}, выставлено {period['mark']}")
+        if period["missing"]:
+            return "—", _number_key(None), MISSING, "Отметка не выставлена"
+        number = final_results.mark_number(period["mark"])
+        return (period["mark"] or "-", _number_key(number),
+                RED_MARK if bad else None, tip)
+
+    if kind == "class":
+        return row["class"], _class_key(row["class"]), None, ""
+    if kind == "calculated":
+        value = row["calculated"]
+        text = "-" if value is None else f"{value:.2f}"
+        return text, _number_key(value), None, ""
+    if kind == "expected_year":
+        value = row["expected_year"]
+        return str(value or "-"), _number_key(value), None, ""
+    if kind in ("gpa", "year"):
+        if row[f"{kind}_missing"]:
+            return "—", _number_key(None), MISSING, "Отметка не выставлена"
+        text = row[kind] or "-"
+        bad = kind == "year" and row["year_mismatch"]
+        return (text, _number_key(final_results.mark_number(row[kind])),
+                RED_MARK if bad else None, row["comment"] if bad else "")
+    if kind == "status":
+        return (row["status"], row["status"],
+                STATUS_COLORS[row["status_type"]][0], row["comment"])
+    text = str(row.get(kind) or "")
+    return text, text.lower(), None, text
+
+
+def save_report(path, rows):
+    """Excel-отчёт с теми же колонками и подсветкой, что и на экране."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Итоги онлайн"
+    columns = table_columns(rows)
+    ws.append([title for title, _, _ in columns])
+    for cell in ws[1]:
+        cell.font = Font(bold=True, color="FFFFFF", size=10)
+        cell.fill = PatternFill("solid", start_color="059669")
+        cell.alignment = Alignment(horizontal="center", vertical="center",
+                                   wrap_text=True)
+
+    fills = {}
+    for row_idx, row in enumerate(rows, start=2):
+        for col_idx, (_, kind, key) in enumerate(columns, start=1):
+            text, _, color, _ = cell_info(row, kind, key)
+            value = text
+            if kind in ("avg", "calculated") and text not in ("", "-"):
+                value = float(text)
+            elif kind in ("mark", "gpa", "year", "expected_year"):
+                number = final_results.mark_number(text)
+                value = text if number is None else number
+            cell = ws.cell(row=row_idx, column=col_idx, value=value)
+            if kind in ("avg", "calculated"):
+                cell.number_format = "0.00"
+            if kind not in ("student", "subject", "teacher", "comment"):
+                cell.alignment = Alignment(horizontal="center")
+            if color:
+                if color not in fills:
+                    fills[color] = PatternFill("solid", start_color=color)
+                cell.fill = fills[color]
+
+    widths = {"class": 8, "student": 32, "subject": 28, "teacher": 30,
+              "status": 20, "comment": 60, "expected_year": 12, "year": 11}
+    for col_idx, (_, kind, _) in enumerate(columns, start=1):
+        ws.column_dimensions[get_column_letter(col_idx)].width = (
+            widths.get(kind, 9))
+    ws.freeze_panes = "C2"
+    building_map.excel_add_column(ws)
+    ws.auto_filter.ref = (
+        f"A1:{get_column_letter(ws.max_column)}{ws.max_row}")
+    wb.save(path)
+
+
+# ============================================================
+# Поток: проверка выбранных классов
+# ============================================================
+class OnlineResultsThread(QThread):
+    progress = Signal(int, int, str)
+    rows_ready = Signal(list)
+    done = Signal(list)          # список проблем
     log = Signal(str)
+    old_portal = Signal(str)     # что пришлось взять со старого портала
 
-    def __init__(self, auth, class_level):
+    def __init__(self, auth, classes, academic_year_id):
         super().__init__()
         self.auth = auth
-        self.class_level = class_level
+        self.classes = classes
+        self.academic_year_id = academic_year_id
+        self._is_running = True
+
+    def stop(self):
+        self._is_running = False
 
     def run(self):
+        problems, old = [], set()
         try:
-            self.log.emit(f"[Online] Загружаю группы параллели {self.class_level}...")
-            data = self.auth.fetch(
-                "https://dnevnik.mos.ru/jersey/api/groups",
-                {
-                    "academic_year_id": self.auth.aid,
-                    "class_level_id": self.class_level,
-                    "pid": self.auth.pid,
-                    "with_lessons_only": "false",
-                },
-            ) or []
-            self.log.emit(f"[Online] Получено групп: {len(data)}")
-            self.finished.emit(data)
-        except Exception as e:
-            import traceback
-            self.error.emit(f"{type(e).__name__}: {e}\n\n{traceback.format_exc()}")
-            self.finished.emit([])
+            from collector import MarksDataCollector
+            self.auth.aid = str(self.academic_year_id)
+            self.auth.curr_aid = str(self.academic_year_id)
+            collector = MarksDataCollector(self.auth)
+            api = SchoolApi(self.auth)
+            y1 = final_results.year_start(self.academic_year_id)
 
-
-# ============================================================
-# Поток: загрузка учеников + отметок для группы
-# ============================================================
-class OnlineStudentsMarksLoadThread(QThread):
-    finished = Signal(dict)
-    error = Signal(str)
-    log = Signal(str)
-
-    def __init__(self, auth, group_id, class_unit_id):
-        super().__init__()
-        self.auth = auth
-        self.group_id = group_id
-        self.class_unit_id = class_unit_id
-
-    def run(self):
-        try:
-            self.log.emit(f"[Online] Загружаю учеников группы {self.group_id}...")
-            students = self.auth.fetch(
-                "https://dnevnik.mos.ru/core/api/student_profiles",
-                {
-                    'academic_year_id': self.auth.aid,
-                    'class_unit_ids': self.class_unit_id,
-                    'group_ids': self.group_id,
-                    'per_page': 1000,
-                    'pid': self.auth.pid,
-                    'with_archived_groups': 'true',
-                    'with_deleted': 'true',
-                    'with_final_marks': 'true',
-                    'with_groups': 'true',
-                    'with_home_based': 'true',
-                },
-            ) or []
-            self.log.emit(f"[Online] Получено учеников: {len(students)}")
-
-            self.log.emit(f"[Online] Загружаю отметки группы {self.group_id}...")
-            all_marks = []
-            page = 1
-            per_page = 1000
-
-            now = datetime.now()
-            if now.month >= 9:
-                start_date = f"01.09.{now.year}"
-                end_date = f"31.08.{now.year + 1}"
-            else:
-                start_date = f"01.09.{now.year - 1}"
-                end_date = f"31.08.{now.year}"
-
-            while True:
-                page_data = self.auth.fetch(
-                    "https://dnevnik.mos.ru/core/api/marks",
-                    {
-                        'created_at_from': start_date,
-                        'created_at_to': end_date,
-                        'group_ids': self.group_id,
-                        'per_page': per_page,
-                        'page': page,
-                        'pid': self.auth.pid,
-                    },
-                ) or []
-                if not page_data:
+            total = len(self.classes)
+            for number, class_info in enumerate(self.classes, start=1):
+                if not self._is_running:
+                    self.log.emit("[Итоги] ⏹ Проверка остановлена.")
                     break
-                all_marks.extend(page_data)
-                if len(page_data) < per_page:
-                    break
-                page += 1
-
-            self.log.emit(f"[Online] Получено отметок: {len(all_marks)}")
-            self.finished.emit({"students": students, "marks": all_marks})
+                name = class_info.get("name", "")
+                self.progress.emit(number, total, name)
+                try:
+                    data = final_results.load_class(
+                        self.auth, collector, class_info, y1, api)
+                except Exception as e:
+                    problems.append(f"{name}: {type(e).__name__}: {e}")
+                    continue
+                problems.extend(data["problems"])
+                old |= data["old"]
+                for note in data["notes"]:
+                    self.log.emit(f"[Итоги] {name}: {note}")
+                unknown = sorted(data["unknown"], key=str)
+                if unknown:
+                    problems.append(
+                        f"{name}: не удалось определить периоды аттестации "
+                        f"{unknown} — их отметки не показаны")
+                self.log.emit(f"[Итоги] {name}: строк {len(data['rows'])}")
+                self.rows_ready.emit(data["rows"])
+            if old:
+                reasons = "; ".join(
+                    f"{kind}: {why}" for kind, why in sorted(api.errors.items())
+                    if kind in old)
+                text = (f"со старого портала взяты {', '.join(sorted(old))}"
+                        + (f" ({reasons})" if reasons else ""))
+                self.log.emit(f"[Итоги] ⚠ {text}")
+                self.old_portal.emit(text)
         except Exception as e:
-            import traceback
-            self.error.emit(f"{type(e).__name__}: {e}\n\n{traceback.format_exc()}")
-            self.finished.emit({"students": [], "marks": []})
+            problems.append(f"{type(e).__name__}: {e}")
+        finally:
+            self.done.emit(problems)
 
 
 # ============================================================
 # Вкладка
 # ============================================================
 class CheckResultsTab5_9Online(QWidget):
-    """Проверка итоговых отметок 5-11 онлайн + средние баллы по периодам."""
-    log_signal = Signal(str)
+    """Проверка итоговых отметок 5–11 классов по данным ЭЖД."""
 
     def __init__(self, parent):
         super().__init__()
         self.main_window = parent
         self.auth = None
-        self.all_groups_by_level = defaultdict(list)
-        self.current_level_groups = []
-        self.current_class_groups = []
+        self.academic_year_id = 14
         self.all_results = []
+        self.shown_results = []
+        self._titles = []                # заголовки колонок таблицы
+        self._load_failed = False
+        self._old_portal = ""            # что взято со старого портала
+        self.classes_thread = None
+        self.check_thread = None
         self._is_loading = False
+        self._discard = False
+        self._filter_timer = QTimer(self)
+        self._filter_timer.setSingleShot(True)
+        self._filter_timer.setInterval(250)
+        self._filter_timer.timeout.connect(self.apply_filter)
         self.initUI()
-        self.log_signal.connect(self.append_to_status)
 
+    # ================================================================
+    # UI
+    # ================================================================
     def initUI(self):
-        main_layout = QVBoxLayout(self)
-        main_layout.setSpacing(12)
-        main_layout.setContentsMargins(16, 14, 16, 14)
+        outer = QVBoxLayout(self)
+        outer.setSpacing(6)
+        outer.setContentsMargins(10, 8, 10, 8)
 
-        # Заголовок
         title = QLabel("🎯  Проверка итогов Online (5-11)")
         title.setStyleSheet(
-            "font-size: 16pt; font-weight: 700; color: #0f172a; padding: 2px 0 4px 0;"
-        )
-        main_layout.addWidget(title)
+            "font-size: 13pt; font-weight: 700; color: #0f172a;"
+            "padding: 2px 0 4px 0;")
+        outer.addWidget(title)
 
         subtitle = QLabel(
-            "Данные загружаются напрямую из ЭЖД МЭШ. "
-            "Выберите параллель, класс и журнал."
-        )
+            "Сравнение отметок, выставленных в ЭЖД, со средними баллами. "
+            "Выберите классы, параллели или корпуса. Блоки сворачиваются "
+            "щелчком по заголовку.")
         subtitle.setWordWrap(True)
         subtitle.setStyleSheet("color: #64748b; margin-bottom: 4px;")
-        main_layout.addWidget(subtitle)
+        outer.addWidget(subtitle)
 
-        # === Панель управления ===
-        settings_group = QGroupBox("Онлайн-проверка итогов")
-        settings_layout = QGridLayout(settings_group)
-        settings_layout.setVerticalSpacing(10)
-        settings_layout.setHorizontalSpacing(12)
+        # === Секция 1: классы ===
+        self.section_classes = CollapsibleSection(
+            "🎓  Параллели и классы (5-11)", expanded=True,
+            accent_color="#7c3aed", accent_border="#c4b5fd",
+            accent_bg="#f5f3ff", accent_hover="#ede9fe")
+        layout = self.section_classes.content_layout()
+        row = QHBoxLayout()
+        self.load_classes_btn = QPushButton("📋  Загрузить классы")
+        self.load_classes_btn.setEnabled(False)
+        self.load_classes_btn.clicked.connect(self.load_classes)
+        row.addWidget(self.load_classes_btn)
+        row.addStretch()
+        layout.addLayout(row)
+        self.class_picker = ClassPicker(min_h=220, max_h=420)
+        self.class_picker.changed.connect(self._update_buttons)
+        layout.addWidget(self.class_picker)
+        outer.addWidget(self.section_classes)
 
-        settings_layout.addWidget(QLabel("Параллель:"), 0, 0)
-        self.level_combo = QComboBox()
-        self.level_combo.setMinimumWidth(160)
-        self.level_combo.addItem("Выберите параллель", None)
-        for level in range(5, 12):
-            self.level_combo.addItem(f"{level} класс", level)
-        self.level_combo.currentIndexChanged.connect(self.on_level_changed)
-        settings_layout.addWidget(self.level_combo, 0, 1)
-
-        self.load_groups_btn = QPushButton("📋  1. Загрузить журналы параллели")
-        self.load_groups_btn.setMinimumHeight(38)
-        self.load_groups_btn.setEnabled(False)
-        self.load_groups_btn.setStyleSheet("""
-            QPushButton {
-                background: #ecfdf5; color: #059669;
-                border: 1px solid #a7f3d0; font-weight: 600;
-            }
-            QPushButton:hover { background: #d1fae5; }
-            QPushButton:disabled {
-                background: #f1f5f9; color: #94a3b8;
-                border-color: #e2e8f0;
-            }
-        """)
-        self.load_groups_btn.clicked.connect(self.load_groups)
-        settings_layout.addWidget(self.load_groups_btn, 0, 2, 1, 2)
-
-        settings_layout.addWidget(QLabel("Класс:"), 1, 0)
-        self.class_combo = QComboBox()
-        self.class_combo.setMinimumWidth(220)
-        self.class_combo.addItem("— выберите класс —", None)
-        self.class_combo.setEnabled(False)
-        self.class_combo.currentIndexChanged.connect(self.on_class_changed)
-        settings_layout.addWidget(self.class_combo, 1, 1)
-
-        settings_layout.addWidget(QLabel("Журнал:"), 1, 2)
-        self.group_combo = QComboBox()
-        self.group_combo.setMinimumWidth(400)
-        self.group_combo.addItem("— выберите журнал —", None)
-        self.group_combo.setEnabled(False)
-        self.group_combo.currentIndexChanged.connect(self._update_check_btn)
-        settings_layout.addWidget(self.group_combo, 1, 3)
-
-        self.check_btn = QPushButton("🔍  2. Проверить итоговые отметки")
+        # === Секция 2: управление ===
+        self.section_control = CollapsibleSection(
+            "⚙️  Управление", expanded=True,
+            accent_color="#059669", accent_border="#6ee7b7",
+            accent_bg="#ecfdf5", accent_hover="#d1fae5")
+        layout = self.section_control.content_layout()
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.check_btn = QPushButton("🔍  Проверить выбранные классы")
+        self.check_btn.setMinimumHeight(32)
         self.check_btn.setEnabled(False)
-        self.check_btn.setMinimumHeight(42)
-        self.check_btn.setStyleSheet(PRIMARY_BTN + "QPushButton { font-size: 11pt; }")
+        self.check_btn.setStyleSheet(_button_style("#059669", "#047857"))
         self.check_btn.clicked.connect(self.check_results)
-        settings_layout.addWidget(self.check_btn, 2, 0, 1, 2)
-
+        row.addWidget(self.check_btn)
+        self.stop_btn = QPushButton("⏹  Остановить")
+        self.stop_btn.setEnabled(False)
+        self.stop_btn.clicked.connect(self.stop_check)
+        row.addWidget(self.stop_btn)
+        row.addStretch()
         self.export_btn = QPushButton("📊  Экспорт в Excel")
         self.export_btn.setEnabled(False)
-        self.export_btn.setStyleSheet(SUCCESS_BTN)
+        self.export_btn.setStyleSheet(_button_style("#0284c7", "#0369a1"))
         self.export_btn.clicked.connect(self.export_to_excel)
-        settings_layout.addWidget(self.export_btn, 2, 2, 1, 2)
-
+        row.addWidget(self.export_btn)
+        layout.addLayout(row)
+        self.rules_label = QLabel("")
+        self.rules_label.setWordWrap(True)
+        self.rules_label.setStyleSheet("color: #475569;")
+        layout.addWidget(self.rules_label)
         self.progress_bar = QProgressBar()
         self.progress_bar.setVisible(False)
-        settings_layout.addWidget(self.progress_bar, 3, 0, 1, 4)
+        layout.addWidget(self.progress_bar)
+        outer.addWidget(self.section_control)
 
-        main_layout.addWidget(settings_group)
-
-        # === Фильтры ===
-        filter_group = QGroupBox("🔎  Фильтры")
-        filter_group.setStyleSheet("""
-            QGroupBox {
-                font-size: 11pt; font-weight: 700;
-                color: #0369a1; border: 1px solid #7dd3fc;
-                border-radius: 10px; margin-top: 12px;
-                padding: 18px 14px 14px 14px; background: #ffffff;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin; left: 12px; padding: 0 6px;
-            }
-        """)
-        filter_layout = QHBoxLayout(filter_group)
-        filter_layout.setSpacing(10)
-        filter_layout.setContentsMargins(10, 6, 10, 10)
-
-        filter_layout.addWidget(QLabel("Ученик:"))
-        self.filter_student = QLineEdit()
-        self.filter_student.setPlaceholderText("ФИО")
-        self.filter_student.setFixedWidth(180)
-        self.filter_student.textChanged.connect(self.apply_filter)
-        filter_layout.addWidget(self.filter_student)
-
-        filter_layout.addWidget(QLabel("Статус:"))
+        # === Секция 3: фильтры ===
+        self.section_filters = CollapsibleSection(
+            "🔎  Фильтры", expanded=True,
+            accent_color="#0369a1", accent_border="#7dd3fc",
+            accent_bg="#f0f9ff", accent_hover="#e0f2fe")
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+        self.text_filters = {}
+        for col, (key, caption, hint) in enumerate((
+                ("class", "Класс:", "напр. 5-А"),
+                ("subject", "Предмет:", "напр. Алгебра"),
+                ("student", "Ученик:", "ФИО"),
+                ("teacher", "Учитель:", "ФИО"))):
+            grid.addWidget(QLabel(caption), 0, col * 2)
+            edit = QLineEdit()
+            edit.setPlaceholderText(hint)
+            edit.textChanged.connect(self._filters_changed)
+            grid.addWidget(edit, 0, col * 2 + 1)
+            self.text_filters[key] = edit
+        grid.addWidget(QLabel("Статус:"), 1, 0)
         self.filter_status = QComboBox()
-        self.filter_status.addItems([
-            "Все статусы", "✅ СОВПАДАЕТ", "❌ НЕ СОВПАДАЕТ",
-            "⚠️ НЕТ ГПА", "⚠️ ДОЛГ (А/З)", "⚠️ НПА", "⚠️ НЕТ ДАННЫХ",
-        ])
-        self.filter_status.setFixedWidth(180)
-        self.filter_status.currentTextChanged.connect(self.apply_filter)
-        filter_layout.addWidget(self.filter_status)
-
-        self.clear_filters_btn = QPushButton("Очистить")
-        self.clear_filters_btn.setStyleSheet("""
-            QPushButton {
-                background: #fff1f2; color: #be123c;
-                border: 1px solid #fecdd3; font-weight: 600;
-            }
-            QPushButton:hover { background: #ffe4e6; }
-        """)
-        self.clear_filters_btn.clicked.connect(self.clear_filters)
-        filter_layout.addWidget(self.clear_filters_btn)
-        filter_layout.addStretch()
-
-        main_layout.addWidget(filter_group)
+        self.filter_status.addItem("Все статусы", None)
+        for code, text in final_results.STATUSES.items():
+            self.filter_status.addItem(text, code)
+        self.filter_status.currentIndexChanged.connect(self._filters_changed)
+        grid.addWidget(self.filter_status, 1, 1)
+        self.mismatch_only_cb = QCheckBox("Только несоответствия")
+        self.mismatch_only_cb.setStyleSheet(
+            "font-weight: 700; color: #b91c1c;")
+        self.mismatch_only_cb.stateChanged.connect(self._filters_changed)
+        grid.addWidget(self.mismatch_only_cb, 1, 2, 1, 2)
+        clear = QPushButton("Очистить фильтры")
+        clear.clicked.connect(self.clear_filters)
+        grid.addWidget(clear, 1, 7)
+        wrap = QWidget()
+        wrap.setLayout(grid)
+        self.section_filters.content_layout().addWidget(wrap)
+        outer.addWidget(self.section_filters)
 
         # === Таблица ===
         self.results_table = QTableWidget()
         self.results_table.setAlternatingRowColors(True)
-        self.results_table.setSortingEnabled(False)
         self.results_table.setSelectionBehavior(
-            QTableWidget.SelectionBehavior.SelectRows
-        )
+            QTableWidget.SelectionBehavior.SelectRows)
         self.results_table.setEditTriggers(
-            QTableWidget.EditTrigger.NoEditTriggers
-        )
+            QTableWidget.EditTrigger.NoEditTriggers)
         self.results_table.horizontalHeader().setStretchLastSection(True)
-        main_layout.addWidget(self.results_table, 1)
+        self.results_table.verticalHeader().setDefaultSectionSize(28)
+        self.results_table.setMinimumHeight(320)
+        outer.addWidget(self.results_table, 1)
 
-        # === Статус ===
         self.status_label = QLabel("Готов к работе")
-        self.status_label.setStyleSheet("""
-            color: #065f46; background: #ecfdf5;
-            border-radius: 6px; padding: 7px 10px;
-            font-weight: 600;
-        """)
-        main_layout.addWidget(self.status_label)
+        self.status_label.setStyleSheet(
+            "color: #065f46; background: #ecfdf5; border-radius: 6px;"
+            "padding: 4px 8px; font-weight: 600;")
+        outer.addWidget(self.status_label)
 
         self.setStyleSheet(TAB_STYLE)
+        self._show_rules()
 
-    # ================================================================
-    # Служебные методы
-    # ================================================================
     def append_to_status(self, text):
         self.status_label.setText(str(text)[:200])
-        QApplication.processEvents()
+
+    def _show_rules(self):
+        rules = current_rules()
+        self.rules_label.setText(
+            f"📏 За период: {rules.describe(rules.period)}.\n"
+            f"Годовая: {rules.describe(rules.year)}. "
+            "Изменить границы можно в «Настройках».\n"
+            "Красный — отметка не соответствует баллу; «—» на светло-красном — "
+            f"не выставлена (за {final_results.DUE_DAYS} дней до конца "
+            "периода и позже).")
 
     # ================================================================
-    # Авторизация
+    # Авторизация, год, настройки
     # ================================================================
     def on_auth_updated(self, auth):
         self.auth = auth
-        self.load_groups_btn.setEnabled(bool(auth))
+        self.load_classes_btn.setEnabled(bool(auth) and not self._is_loading)
+        self._update_buttons()
 
     def on_academic_year_updated(self, aid):
-        self.all_groups_by_level.clear()
-        self.current_level_groups = []
-        self.current_class_groups = []
-        self.class_combo.clear()
-        self.class_combo.addItem("— выберите класс —", None)
-        self.group_combo.clear()
-        self.group_combo.addItem("— выберите журнал —", None)
-        self.class_combo.setEnabled(False)
-        self.group_combo.setEnabled(False)
-        self._update_check_btn()
+        self.academic_year_id = aid
         if self.auth:
             self.auth.aid = str(aid)
             self.auth.curr_aid = str(aid)
+        if self._is_loading:
+            self._discard = True         # данные прошлого года не показываем
+            self.stop_check()
+        self.all_results = []
+        self.class_picker.set_classes([])
+        self.apply_filter()
+        self._update_buttons()
+
+    def reload_settings(self):
+        """Изменились настройки: пересчитываем уже загруженные строки."""
+        self._show_rules()
+        if self.all_results and not self._is_loading:
+            self._evaluate_all()
+            self.apply_filter()
 
     # ================================================================
-    # Загрузка параллели
+    # Классы
     # ================================================================
-    def on_level_changed(self, index):
-        self.current_level_groups = []
-        self.current_class_groups = []
-        self.class_combo.clear()
-        self.class_combo.addItem("— выберите класс —", None)
-        self.class_combo.setEnabled(False)
-        self.group_combo.clear()
-        self.group_combo.addItem("— выберите журнал —", None)
-        self.group_combo.setEnabled(False)
-        self._update_check_btn()
-
-        level = self.level_combo.currentData()
-        if level and level in self.all_groups_by_level:
-            self._populate_classes_from_groups(self.all_groups_by_level[level])
-
-    def load_groups(self):
+    def load_classes(self):
         if not self.auth:
             QMessageBox.warning(self, "Ошибка", "Нет авторизации.")
             return
-        level = self.level_combo.currentData()
-        if not level:
-            QMessageBox.warning(self, "Ошибка", "Выберите параллель.")
-            return
-        if self._is_loading:
-            return
+        self.auth.aid = str(self.academic_year_id)
+        self.load_classes_btn.setEnabled(False)
+        self.load_classes_btn.setText("⏳  Загрузка...")
+        self._load_failed = False
+        self.classes_thread = OnlineClassesLoadThread(self.auth)
+        self.classes_thread.log.connect(self.append_to_status)
+        self.classes_thread.finished.connect(self.on_classes_loaded)
+        self.classes_thread.error.connect(self.on_load_error)
+        self.classes_thread.start()
 
-        self._is_loading = True
-        self.load_groups_btn.setEnabled(False)
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setRange(0, 0)
-        self.progress_bar.setFormat("Загрузка списка журналов...")
-
-        self.groups_thread = OnlineGroupsLoadThread(self.auth, level)
-        self.groups_thread.log.connect(self.append_to_status)
-        self.groups_thread.finished.connect(
-            lambda g: self.on_groups_loaded(g, level)
-        )
-        self.groups_thread.error.connect(self.on_load_error)
-        self.groups_thread.start()
-
-    def on_groups_loaded(self, groups, level):
-        self._is_loading = False
-        self.progress_bar.setVisible(False)
-        self.progress_bar.setRange(0, 100)
-        self.load_groups_btn.setEnabled(True)
-
-        if not groups:
-            QMessageBox.warning(self, "Внимание", "Список групп пуст.")
-            return
-
-        valid = []
-        for g in groups:
-            if g.get("is_metagroup") or g.get("is_ndo"):
-                continue
-            if not g.get("class_unit_id"):
-                continue
-            valid.append(g)
-
-        if not valid:
-            QMessageBox.warning(self, "Внимание", "Не найдено подходящих групп.")
-            return
-
-        self.all_groups_by_level[level] = valid
-        self.current_level_groups = valid
-        self._populate_classes_from_groups(valid)
-
-        QMessageBox.information(
-            self, "Готово",
-            f"Загружено групп: {len(valid)}\n"
-            f"Теперь выберите класс и предмет."
-        )
-
-    def _populate_classes_from_groups(self, groups):
-        classes = {}
-        for g in groups:
-            cu_id = g.get("class_unit_id")
-            cu_name = g.get("class_unit_name") or ""
-            if cu_id and cu_id not in classes:
-                classes[cu_id] = cu_name
-
-        self.class_combo.clear()
-        self.class_combo.addItem("— выберите класс —", None)
-        sorted_classes = sorted(classes.items(), key=lambda x: (x[1] or ""))
-        for cu_id, cu_name in sorted_classes:
-            self.class_combo.addItem(cu_name or f"ID {cu_id}", cu_id)
-
-        self.class_combo.setEnabled(bool(classes))
+    def on_classes_loaded(self, classes):
+        self.load_classes_btn.setEnabled(True)
+        self.load_classes_btn.setText("📋  Загрузить классы")
+        classes = [c for c in classes if 5 <= c.get("level", 0) <= 11]
         if not classes:
-            self.append_to_status("⚠️ В параллели нет классов.")
-        else:
-            self.append_to_status(f"Найдено классов: {len(classes)}")
-
-    # ================================================================
-    # Выбор класса → журналы
-    # ================================================================
-    def on_class_changed(self, index):
-        cu_id = self.class_combo.currentData()
-        self.group_combo.clear()
-        self.group_combo.addItem("— выберите журнал —", None)
-        self.group_combo.setEnabled(False)
-        self._update_check_btn()
-
-        if not cu_id:
+            if not self._load_failed:    # об ошибке уже сообщили
+                QMessageBox.warning(self, "Ошибка", "Список классов пуст.")
             return
+        self.class_picker.set_classes(classes)
+        self._update_buttons()
+        self.append_to_status(f"✅ Загружено классов 5-11: {len(classes)}")
+        print("🏫 " + buildings_summary(classes))
 
-        class_groups = [
-            g for g in self.current_level_groups
-            if g.get("class_unit_id") == cu_id
-        ]
-        if not class_groups:
-            self.append_to_status("⚠️ Для класса нет журналов.")
-            return
+    def on_load_error(self, text):
+        self._load_failed = True
+        QMessageBox.critical(self, "Ошибка загрузки", text)
 
-        class_groups.sort(
-            key=lambda x: (x.get("subject_name") or "", x.get("name") or "")
-        )
-        for g in class_groups:
-            subj = g.get("subject_name") or ""
-            gname = g.get("name") or ""
-            self.group_combo.addItem(f"{subj} — {gname}", g)
-
-        self.current_class_groups = class_groups
-        self.group_combo.setEnabled(True)
-        self.append_to_status(f"Найдено журналов: {len(class_groups)}")
-
-    def _update_check_btn(self):
-        has_group = self.group_combo.currentData() is not None
-        self.check_btn.setEnabled(has_group and not self._is_loading)
-
-    def on_load_error(self, err):
-        self._is_loading = False
-        self.progress_bar.setVisible(False)
-        self.progress_bar.setRange(0, 100)
-        self.load_groups_btn.setEnabled(True)
-        QMessageBox.critical(self, "Ошибка загрузки", err)
+    def _update_buttons(self, *_):
+        selected = len(self.class_picker.checked_classes())
+        self.check_btn.setEnabled(
+            bool(selected and self.auth and not self._is_loading))
+        self.section_classes.set_status_suffix(
+            f"выбрано классов: {selected}" if selected else "")
 
     # ================================================================
     # Проверка
@@ -594,614 +540,218 @@ class CheckResultsTab5_9Online(QWidget):
     def check_results(self):
         if self._is_loading:
             return
-        group = self.group_combo.currentData()
-        if not group:
-            QMessageBox.warning(self, "Ошибка", "Выберите журнал.")
+        classes = self.class_picker.checked_classes()
+        if not classes:
+            QMessageBox.warning(self, "Ошибка",
+                                "Выберите хотя бы один класс.")
             return
-
-        group_id = group.get("id")
-        class_unit_id = group.get("class_unit_id")
-        if not group_id or not class_unit_id:
-            QMessageBox.warning(self, "Ошибка", "У группы нет class_unit_id.")
-            return
-
         self._is_loading = True
-        self.check_btn.setEnabled(False)
-        self.export_btn.setEnabled(False)
-        self.results_table.clear()
-        self.results_table.setRowCount(0)
-        self.results_table.setColumnCount(0)
+        self._discard = False
+        self._old_portal = ""
         self.all_results = []
-
+        self.apply_filter()
+        self.check_btn.setEnabled(False)
+        self.load_classes_btn.setEnabled(False)
+        self.export_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
         self.progress_bar.setVisible(True)
-        self.progress_bar.setRange(0, 0)
-        self.progress_bar.setFormat("Загрузка учеников и отметок...")
+        self.progress_bar.setRange(0, len(classes))
+        self.progress_bar.setValue(0)
 
-        self.data_thread = OnlineStudentsMarksLoadThread(
-            self.auth, group_id, class_unit_id
-        )
-        self.data_thread.log.connect(self.append_to_status)
-        self.data_thread.finished.connect(
-            lambda payload: self.on_data_loaded(payload, group)
-        )
-        self.data_thread.error.connect(self.on_load_error)
-        self.data_thread.start()
+        self.check_thread = OnlineResultsThread(
+            self.auth, classes, self.academic_year_id)
+        self.check_thread.progress.connect(self._on_progress)
+        self.check_thread.rows_ready.connect(self._on_rows_ready)
+        self.check_thread.log.connect(self.append_to_status)
+        self.check_thread.old_portal.connect(self._on_old_portal)
+        self.check_thread.done.connect(self._on_check_done)
+        self.check_thread.start()
 
-    def on_data_loaded(self, payload, group):
-        try:
-            students = payload.get("students") or []
-            marks = payload.get("marks") or []
+    def stop_check(self):
+        if self.check_thread:
+            self.check_thread.stop()
+            self.stop_btn.setEnabled(False)
+            self.append_to_status("Останавливаю после текущего класса...")
 
-            if not students:
-                QMessageBox.warning(self, "Внимание", "Нет учеников в группе.")
-                return
+    def _on_progress(self, current, total, name):
+        self.progress_bar.setValue(current - 1)
+        self.progress_bar.setFormat(f"Проверка {current}/{total}: {name}")
 
-            class_name = group.get("class_unit_name") or ""
-            subject_name = group.get("subject_name") or ""
-            class_level_id = group.get("class_level_id")
+    def _on_old_portal(self, text):
+        self._old_portal = text
 
-            if class_level_id in (10, 11):
-                period_mapping = PERIOD_MAPPING_SEMESTERS
-                is_high = True
-            else:
-                period_mapping = PERIOD_MAPPING_TRIMESTERS
-                is_high = False
+    def _on_rows_ready(self, rows):
+        if not self._discard:
+            self.all_results.extend(rows)
 
-            marks_by_student = defaultdict(list)
-            for m in marks:
-                sid = m.get("student_profile_id")
-                if sid is not None:
-                    marks_by_student[sid].append(m)
-
-            for student in students:
-                sid = student.get("id")
-                self._process_student(
-                    student,
-                    marks_by_student.get(sid, []),
-                    class_name, subject_name,
-                    period_mapping, is_high,
-                )
-
-            self.display_all_results()
-            self.clear_filters()
-            if self.all_results:
-                self.export_btn.setEnabled(True)
-
-            self.append_to_status(
-                f"Учеников: {len(students)}, отметок: {len(marks)}, "
-                f"строк: {len(self.all_results)}"
-            )
-        finally:
-            self._is_loading = False
-            self.check_btn.setEnabled(True)
-            self.progress_bar.setVisible(False)
-            self.progress_bar.setRange(0, 100)
-
-    # ================================================================
-    # Обработка одного ученика
-    # ================================================================
-    def _process_student(self, student, student_marks,
-                         class_name, subject_name,
-                         period_mapping, is_high_school):
-        final_marks_by_period = {}
-        gpa_mark = ''
-
-        for mark in student.get('final_marks', []):
-            period_id = mark.get('attestation_period_id')
-            value_obj = mark.get('value', {})
-            mark_type = mark.get('mark_type', '')
-            if isinstance(value_obj, dict):
-                value = value_obj.get('parsedValue') or value_obj.get('source')
-            else:
-                value = value_obj
-
-            if value == 'А/З' or (isinstance(value, str) and 'А/З' in value):
-                mark_value = 'А/З'
-            elif value is not None:
-                try:
-                    if isinstance(value, (int, float)) or (
-                        isinstance(value, str) and value.replace('.', '').isdigit()
-                    ):
-                        mark_value = str(int(float(value)))
-                    else:
-                        mark_value = str(value)
-                except Exception:
-                    mark_value = str(value)
-            else:
-                continue
-
-            if mark_type == 'intermediate_attestation':
-                gpa_mark = mark_value
-                continue
-
-            if period_id and period_id in period_mapping:
-                final_marks_by_period[period_mapping[period_id]] = mark_value
-            if mark.get('is_year_mark'):
-                final_marks_by_period['Год'] = mark_value
-
-        period_avgs = self._compute_period_averages(student_marks, period_mapping)
-        fio = self._get_student_full_name(student)
-
-        if is_high_school:
-            result = self._process_result_high(
-                class_name, fio, subject_name,
-                final_marks_by_period.get('П1'),
-                final_marks_by_period.get('П2'),
-                gpa_mark,
-                final_marks_by_period.get('Год'),
-                period_avgs.get('П1'),
-                period_avgs.get('П2'),
-            )
-        else:
-            result = self._process_result_middle(
-                class_name, fio, subject_name,
-                final_marks_by_period.get('Т1'),
-                final_marks_by_period.get('Т2'),
-                final_marks_by_period.get('Т3'),
-                gpa_mark,
-                final_marks_by_period.get('Год'),
-                period_avgs.get('Т1'),
-                period_avgs.get('Т2'),
-                period_avgs.get('Т3'),
-            )
-
-        if result:
-            self.all_results.append(result)
-
-    def _compute_period_averages(self, student_marks, period_mapping):
-        periods = {}
-        now = datetime.now()
-        if now.month >= 9:
-            y1 = now.year
-            y2 = now.year + 1
-        else:
-            y1 = now.year - 1
-            y2 = now.year
-
-        for pid, name in period_mapping.items():
-            if name == 'Т1':
-                periods[name] = (datetime(y1, 9, 1), datetime(y1, 11, 30))
-            elif name == 'Т2':
-                periods[name] = (datetime(y1, 12, 1), datetime(y2, 2, 28))
-            elif name == 'Т3':
-                periods[name] = (datetime(y2, 3, 1), datetime(y2, 5, 31))
-            elif name == 'П1':
-                periods[name] = (datetime(y1, 9, 1), datetime(y1, 12, 31))
-            elif name == 'П2':
-                periods[name] = (datetime(y2, 1, 1), datetime(y2, 5, 31))
-
-        period_values = defaultdict(list)
-        for m in student_marks:
-            date_str = m.get("date")
-            name = m.get("name")
-            weight = m.get("weight") or 1
-            if not date_str or name is None:
-                continue
-            try:
-                d, mo, y = date_str.split(".")
-                dt = datetime(int(y), int(mo), int(d))
-            except Exception:
-                continue
-
-            pname = None
-            for pn, (start, end) in periods.items():
-                if start <= dt <= end:
-                    pname = pn
-                    break
-            if not pname:
-                continue
-
-            try:
-                mark_int = int(name)
-            except Exception:
-                continue
-            try:
-                weight_int = int(weight)
-            except Exception:
-                weight_int = 1
-            period_values[pname].append((mark_int, weight_int))
-
-        result = {}
-        for pname, lst in period_values.items():
-            total_sum = sum(m * w for m, w in lst)
-            total_w = sum(w for _, w in lst)
-            if total_w > 0:
-                result[pname] = round(total_sum / total_w, 2)
-        return result
-
-    def _get_student_full_name(self, student):
-        last = student.get("last_name", "")
-        first = student.get("first_name", "")
-        middle = student.get("middle_name", "")
-        if not last and student.get("user_name"):
-            parts = student.get("user_name", "").split()
-            if len(parts) >= 1:
-                last = parts[0]
-            if len(parts) >= 2:
-                first = parts[1]
-            if len(parts) >= 3:
-                middle = parts[2]
-        parts = [p for p in (last, first, middle) if p]
-        return " ".join(parts) if parts else student.get("short_name", "")
-
-    # ================================================================
-    # Логика проверки
-    # ================================================================
-    def _safe_to_int_mark(self, val):
-        if val is None:
-            return None
-        if isinstance(val, str):
-            v = val.strip()
-            if v in ('А/З', 'НПА'):
-                return v
-            if v in ('', '-'):
-                return None
-        try:
-            return int(float(val))
-        except (ValueError, TypeError):
-            return None
-
-    def _get_expected_period_mark(self, avg_float):
-        if avg_float >= 4.6:
-            return 5
-        elif avg_float >= 3.6:
-            return 4
-        elif avg_float >= 2.6:
-            return 3
-        else:
-            return 'А/З'
-
-    def _get_expected_year_mark(self, avg_float):
-        if avg_float >= 4.5:
-            return 5
-        elif avg_float >= 3.5:
-            return 4
-        elif avg_float >= 2.5:
-            return 3
-        else:
-            return 2
-
-    def _process_result_middle(self, class_name, student_name, subject_name,
-                               t1_val, t2_val, t3_val, gpa_val, year_val,
-                               avg_t1, avg_t2, avg_t3):
-        t1 = self._safe_to_int_mark(t1_val)
-        t2 = self._safe_to_int_mark(t2_val)
-        t3 = self._safe_to_int_mark(t3_val)
-        gpa = self._safe_to_int_mark(gpa_val)
-        year = self._safe_to_int_mark(year_val)
-        return self._build_result(
-            class_name, student_name, subject_name,
-            period_fields=('Т1', 'Т2', 'Т3'),
-            period_values=(t1, t2, t3),
-            period_avgs=(avg_t1, avg_t2, avg_t3),
-            gpa=gpa, year=year,
-            raw_period_values=(t1_val, t2_val, t3_val),
-            gpa_raw=gpa_val, year_raw=year_val,
-        )
-
-    def _process_result_high(self, class_name, student_name, subject_name,
-                             p1_val, p2_val, gpa_val, year_val,
-                             avg_p1, avg_p2):
-        p1 = self._safe_to_int_mark(p1_val)
-        p2 = self._safe_to_int_mark(p2_val)
-        gpa = self._safe_to_int_mark(gpa_val)
-        year = self._safe_to_int_mark(year_val)
-        return self._build_result(
-            class_name, student_name, subject_name,
-            period_fields=('П1', 'П2'),
-            period_values=(p1, p2),
-            period_avgs=(avg_p1, avg_p2),
-            gpa=gpa, year=year,
-            raw_period_values=(p1_val, p2_val),
-            gpa_raw=gpa_val, year_raw=year_val,
-        )
-
-    def _build_result(self, class_name, student_name, subject_name,
-                      period_fields, period_values, period_avgs,
-                      gpa, year, raw_period_values, gpa_raw, year_raw):
-        missing_period = any(v is None for v in period_values)
-        has_debt = has_npa = missing_gpa = False
-
-        if gpa is None:
-            missing_gpa = True
-        elif isinstance(gpa, str) and gpa == 'А/З':
-            has_debt = True
-        elif isinstance(gpa, str) and gpa == 'НПА':
-            has_npa = True
-
-        valid_values = [v for v in period_values if isinstance(v, int)]
-        if isinstance(gpa, int):
-            valid_values.append(gpa)
-
-        if missing_period:
-            status_text, status_type = '⚠️ НЕТ ДАННЫХ', 'missing_data'
-            calculated = calculated_mark = '-'
-        elif missing_gpa:
-            status_text, status_type = '⚠️ НЕТ ГПА', 'missing_gpa'
-            calculated = calculated_mark = '-'
-        elif has_debt:
-            status_text, status_type = '⚠️ ДОЛГ (А/З)', 'debt'
-            calculated = calculated_mark = '-'
-        elif has_npa:
-            status_text, status_type = '⚠️ НПА', 'npa'
-            calculated = calculated_mark = '-'
-        elif not valid_values:
-            status_text, status_type = '⚠️ НЕТ ДАННЫХ', 'missing_data'
-            calculated = calculated_mark = '-'
-        else:
-            calculated = round(sum(valid_values) / len(valid_values), 2)
-            calculated_mark = self._get_expected_year_mark(calculated)
-            if isinstance(year, int):
-                if calculated_mark != year:
-                    status_text, status_type = '❌ НЕ СОВПАДАЕТ', 'mismatch'
-                else:
-                    status_text, status_type = '✅ СОВПАДАЕТ', 'match'
-            else:
-                status_text, status_type = '⚠️ НЕТ ГОДОВОЙ', 'missing_data'
-                calculated_mark = '-'
-
-        result = {
-            'class': class_name,
-            'student': student_name,
-            'subject': subject_name,
-            'gpa': str(gpa_raw) if gpa_raw is not None else '-',
-            'calculated': str(calculated) if calculated != '-' else '-',
-            'calculated_mark': str(calculated_mark) if calculated_mark != '-' else '-',
-            'actual_mark': str(year_raw) if year_raw is not None else '-',
-            'status': status_text,
-            'status_type': status_type,
-        }
-
-        for name, raw, avg in zip(period_fields, raw_period_values, period_avgs):
-            result[f"{name.lower()}_avg"] = f"{avg:.2f}" if avg is not None else '-'
-            result[f"{name.lower()}_mark"] = str(raw) if raw is not None else '-'
-            if avg is not None and raw is not None:
-                expected = self._get_expected_period_mark(avg)
-                try:
-                    actual_int = int(float(raw))
-                except (ValueError, TypeError):
-                    actual_int = None
-                if isinstance(expected, int) and actual_int is not None and expected != actual_int:
-                    result[f"{name.lower()}_mismatch"] = True
-                else:
-                    result[f"{name.lower()}_mismatch"] = False
-            else:
-                result[f"{name.lower()}_mismatch"] = False
-
-        return result
-
-    # ================================================================
-    # Таблица
-    # ================================================================
-    def display_all_results(self):
-        if self.all_results:
-            self._safe_update_table(self.all_results)
-
-    def _safe_update_table(self, results):
-        try:
-            self.results_table.setUpdatesEnabled(False)
-            self.results_table.setSortingEnabled(False)
-            if not results:
-                self.results_table.setRowCount(0)
-                self.results_table.setColumnCount(0)
-                return
-
-            is_high = 'p1_mark' in results[0]
-            if is_high:
-                headers = [
-                    'Класс', 'Ученик', 'Предмет',
-                    'ср. П1', 'П1', 'ср. П2', 'П2',
-                    'ГПА', 'ср. балл', 'ГОД должно', 'ГОД выст.', 'Статус',
-                ]
-                period_keys = ('p1', 'p2')
-            else:
-                headers = [
-                    'Класс', 'Ученик', 'Предмет',
-                    'ср. Т1', 'Т1', 'ср. Т2', 'Т2', 'ср. Т3', 'Т3',
-                    'ГПА', 'ср. балл', 'ГОД должно', 'ГОД выст.', 'Статус',
-                ]
-                period_keys = ('t1', 't2', 't3')
-
-            self.results_table.setColumnCount(len(headers))
-            self.results_table.setHorizontalHeaderLabels(headers)
-            self.results_table.setRowCount(len(results))
-
-            red_bg = QColor(255, 180, 180)
-            for i, r in enumerate(results):
-                col = 0
-                self.results_table.setItem(
-                    i, col, QTableWidgetItem(str(r.get('class', '')))
-                ); col += 1
-                self.results_table.setItem(
-                    i, col, QTableWidgetItem(str(r.get('student', '')))
-                ); col += 1
-                self.results_table.setItem(
-                    i, col, QTableWidgetItem(str(r.get('subject', '')))
-                ); col += 1
-
-                for pk in period_keys:
-                    avg_item = QTableWidgetItem(str(r.get(f'{pk}_avg', '-')))
-                    self.results_table.setItem(i, col, avg_item); col += 1
-
-                    mark_item = QTableWidgetItem(str(r.get(f'{pk}_mark', '-')))
-                    if r.get(f'{pk}_mismatch'):
-                        mark_item.setBackground(red_bg)
-                    self.results_table.setItem(i, col, mark_item); col += 1
-
-                self.results_table.setItem(
-                    i, col, QTableWidgetItem(str(r.get('gpa', '-')))
-                ); col += 1
-                self.results_table.setItem(
-                    i, col, QTableWidgetItem(str(r.get('calculated', '-')))
-                ); col += 1
-                self.results_table.setItem(
-                    i, col, QTableWidgetItem(str(r.get('calculated_mark', '-')))
-                ); col += 1
-
-                actual_item = QTableWidgetItem(str(r.get('actual_mark', '-')))
-                cm = str(r.get('calculated_mark', '-'))
-                am = str(r.get('actual_mark', '-'))
-                if cm != '-' and am != '-':
-                    try:
-                        if int(cm) != int(am):
-                            actual_item.setBackground(red_bg)
-                    except Exception:
-                        pass
-                self.results_table.setItem(i, col, actual_item); col += 1
-
-                status_item = QTableWidgetItem(str(r.get('status', '')))
-                st = r.get('status_type', '')
-                if st == 'match':
-                    status_item.setBackground(QColor(209, 250, 229))
-                    status_item.setForeground(QColor(6, 95, 70))
-                elif st == 'mismatch':
-                    status_item.setBackground(QColor(254, 202, 202))
-                    status_item.setForeground(QColor(153, 27, 27))
-                elif st == 'missing_gpa':
-                    status_item.setBackground(QColor(254, 240, 138))
-                    status_item.setForeground(QColor(133, 77, 14))
-                elif st in ('debt', 'npa'):
-                    status_item.setBackground(QColor(254, 215, 170))
-                    status_item.setForeground(QColor(124, 45, 18))
-                elif st == 'missing_data':
-                    status_item.setBackground(QColor(226, 232, 240))
-                    status_item.setForeground(QColor(30, 41, 59))
-                self.results_table.setItem(i, col, status_item)
-
-            self.results_table.resizeColumnsToContents()
-            if self.results_table.columnCount() > 2:
-                self.results_table.setColumnWidth(0, 70)
-                self.results_table.setColumnWidth(1, 220)
-                self.results_table.setColumnWidth(2, 200)
-        finally:
-            self.results_table.setUpdatesEnabled(True)
-
-    # ================================================================
-    # Фильтры
-    # ================================================================
-    def apply_filter(self):
-        if not self.all_results or self._is_loading:
+    def _on_check_done(self, problems):
+        self._is_loading = False
+        self.progress_bar.setVisible(False)
+        self.stop_btn.setEnabled(False)
+        self.load_classes_btn.setEnabled(bool(self.auth))
+        self._update_buttons()
+        if self._discard:
+            self._discard = False
+            self.all_results = []
+            self.apply_filter()
             return
-        student_f = self.filter_student.text().lower()
-        status_f = self.filter_status.currentText()
+        self._evaluate_all()
+        self.apply_filter()
+        if self._old_portal:
+            QMessageBox.information(
+                self, "Новый портал отдал не всё",
+                "school.mos.ru не ответил на часть запросов, поэтому "
+                f"{self._old_portal}.")
+        if problems:
+            shown = "\n".join(problems[:15])
+            if len(problems) > 15:
+                shown += f"\n… и ещё {len(problems) - 15}"
+            QMessageBox.warning(
+                self, "Проверено не всё",
+                "Часть данных загрузить не удалось:\n\n" + shown)
+        elif not self.all_results:
+            QMessageBox.information(
+                self, "Нет данных",
+                "У выбранных классов не найдено ни отметок, ни итогов.")
 
-        filtered = []
-        for r in self.all_results:
-            if student_f and student_f not in str(r.get('student', '')).lower():
-                continue
-            if status_f != "Все статусы" and r.get('status', '') != status_f:
-                continue
-            filtered.append(r)
+    def _evaluate_all(self):
+        rules = current_rules()
+        for row in self.all_results:
+            final_results.evaluate(row, rules)
 
-        self._safe_update_table(filtered)
-        self.append_to_status(
-            f"Показано: {len(filtered)} из {len(self.all_results)} записей"
-        )
+    # ================================================================
+    # Фильтры и таблица
+    # ================================================================
+    def _filters_changed(self, *_):
+        self._filter_timer.start()
 
     def clear_filters(self):
-        self.filter_student.clear()
+        for edit in self.text_filters.values():
+            edit.clear()
         self.filter_status.setCurrentIndex(0)
-        self.display_all_results()
+        self.mismatch_only_cb.setChecked(False)
+        self._filter_timer.stop()
+        self.apply_filter()
+
+    def _filtered(self):
+        wanted = {key: edit.text().strip().lower()
+                  for key, edit in self.text_filters.items()}
+        status = self.filter_status.currentData()
+        mismatch_only = self.mismatch_only_cb.isChecked()
+        result = []
+        for row in self.all_results:
+            if any(text and text not in str(row[key]).lower()
+                   for key, text in wanted.items() if key != "class"):
+                continue
+            # «5а», «5-А» и «5 а» — один и тот же класс
+            if wanted["class"] and (building_map.norm(wanted["class"])
+                                    not in building_map.norm(row["class"])):
+                continue
+            if status and row["status_type"] != status:
+                continue
+            if mismatch_only and row["status_type"] != "mismatch":
+                continue
+            result.append(row)
+        return result
+
+    def apply_filter(self):
+        if self._is_loading and self.all_results:
+            return                       # строки ещё не оценены
+        self.shown_results = self._filtered()
+        self._fill_table(self.shown_results)
+        self.export_btn.setEnabled(
+            bool(self.shown_results) and not self._is_loading)
+        if self.all_results:
+            bad = sum(r["status_type"] == "mismatch"
+                      for r in self.shown_results)
+            self.append_to_status(
+                f"Показано: {len(self.shown_results)} из "
+                f"{len(self.all_results)} строк, несоответствий: {bad}")
+
+    def _fill_table(self, rows):
+        table = self.results_table
+        # запоминаем, по какой колонке отсортировал пользователь
+        header = table.horizontalHeader()
+        sorted_title, order = None, Qt.SortOrder.AscendingOrder
+        section = header.sortIndicatorSection()
+        if 0 <= section < len(self._titles):
+            sorted_title = self._titles[section]
+            order = header.sortIndicatorOrder()
+        table.setUpdatesEnabled(False)
+        table.setSortingEnabled(False)
+        try:
+            table.setRowCount(0)
+            if not rows:
+                table.setColumnCount(0)
+                return
+            columns = table_columns(rows)
+            self._titles = [c[0] for c in columns]
+            table.setColumnCount(len(columns))
+            table.setHorizontalHeaderLabels(self._titles)
+            header.setSortIndicator(
+                self._titles.index(sorted_title)
+                if sorted_title in self._titles else -1, order)
+            table.setRowCount(len(rows))
+            for i, row in enumerate(rows):
+                for col, (_, kind, key) in enumerate(columns):
+                    text, sort_key, color, tip = cell_info(row, kind, key)
+                    item = SortItem(text, sort_key)
+                    if col == 0:         # номер строки в shown_results
+                        item.setData(Qt.ItemDataRole.UserRole, i)
+                    if color:
+                        item.setBackground(QColor(f"#{color}"))
+                    if kind == "status":
+                        item.setForeground(QColor(
+                            f"#{STATUS_COLORS[row['status_type']][1]}"))
+                    if tip:
+                        item.setToolTip(tip)
+                    table.setItem(i, col, item)
+            table.resizeColumnsToContents()
+            for col, (_, kind, _) in enumerate(columns):
+                width = {"student": 230, "subject": 190,
+                         "teacher": 210}.get(kind)
+                if width:
+                    table.setColumnWidth(col, width)
+        finally:
+            table.setSortingEnabled(True)
+            table.setUpdatesEnabled(True)
+
+    def _rows_in_table_order(self):
+        """Показанные строки в том порядке, в котором они отсортированы."""
+        ordered = []
+        for r in range(self.results_table.rowCount()):
+            item = self.results_table.item(r, 0)
+            if item is not None:
+                ordered.append(
+                    self.shown_results[item.data(Qt.ItemDataRole.UserRole)])
+        return ordered
 
     # ================================================================
     # Экспорт
     # ================================================================
     def export_to_excel(self):
-        if not self.all_results:
+        rows = self._rows_in_table_order()
+        if not rows:
             QMessageBox.warning(self, "Ошибка", "Нет данных для экспорта!")
             return
-
-        is_high = 'p1_mark' in self.all_results[0]
-        filename = (
-            f"Проверка_итогов_online_"
-            f"{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
-        )
-        file_path, _ = QFileDialog.getSaveFileName(
-            self, "Сохранить отчёт", filename, "Excel files (*.xlsx)"
-        )
-        if not file_path:
+        filename = ("Проверка_итогов_online_"
+                    f"{datetime.now():%Y%m%d_%H%M%S}.xlsx")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Сохранить отчёт", filename, "Excel files (*.xlsx)")
+        if not path:
             return
-
         try:
-            wb = Workbook()
-            ws = wb.active
-            ws.title = "Проверка итогов Online"
-
-            if is_high:
-                headers = [
-                    'Класс', 'Ученик', 'Предмет',
-                    'ср. П1', 'П1', 'ср. П2', 'П2',
-                    'ГПА', 'ср. балл', 'ГОД должно', 'ГОД выст.', 'Статус',
-                ]
-                period_keys = ('p1', 'p2')
-            else:
-                headers = [
-                    'Класс', 'Ученик', 'Предмет',
-                    'ср. Т1', 'Т1', 'ср. Т2', 'Т2', 'ср. Т3', 'Т3',
-                    'ГПА', 'ср. балл', 'ГОД должно', 'ГОД выст.', 'Статус',
-                ]
-                period_keys = ('t1', 't2', 't3')
-
-            ws.append(headers)
-
-            header_font = Font(bold=True, color="FFFFFF", size=10)
-            header_fill = PatternFill(
-                start_color="059669", end_color="059669", fill_type="solid"
-            )
-            header_align = Alignment(
-                horizontal='center', vertical='center', wrap_text=True
-            )
-            for col in range(1, len(headers) + 1):
-                c = ws.cell(row=1, column=col)
-                c.font = header_font
-                c.fill = header_fill
-                c.alignment = header_align
-
-            red_fill = PatternFill(
-                start_color="FFB4B4", end_color="FFB4B4", fill_type="solid"
-            )
-            for r in self.all_results:
-                row = [
-                    r.get('class', ''), r.get('student', ''), r.get('subject', ''),
-                ]
-                for pk in period_keys:
-                    row.append(r.get(f'{pk}_avg', '-'))
-                    row.append(r.get(f'{pk}_mark', '-'))
-                row.append(r.get('gpa', '-'))
-                row.append(r.get('calculated', '-'))
-                row.append(r.get('calculated_mark', '-'))
-                row.append(r.get('actual_mark', '-'))
-                row.append(r.get('status', ''))
-                ws.append(row)
-
-            actual_col_idx = len(headers) - 1
-            calculated_col_idx = actual_col_idx - 1
-            for row_idx in range(2, ws.max_row + 1):
-                cm = ws.cell(row=row_idx, column=calculated_col_idx).value
-                am = ws.cell(row=row_idx, column=actual_col_idx).value
-                if cm and cm != '-' and am and am != '-':
-                    try:
-                        if int(str(cm)) != int(str(am)):
-                            ws.cell(row=row_idx, column=actual_col_idx).fill = red_fill
-                    except Exception:
-                        pass
-
-            last_letter = get_column_letter(len(headers))
-            ws.auto_filter.ref = f"A1:{last_letter}{ws.max_row}"
-            ws.freeze_panes = 'A2'
-            ws.column_dimensions['A'].width = 8
-            ws.column_dimensions['B'].width = 30
-            ws.column_dimensions['C'].width = 25
-
-            wb.save(file_path)
-            self.append_to_status(f"Отчёт сохранён: {file_path}")
-
-            reply = QMessageBox.question(
-                self, "Готово",
-                f"Отчёт сохранён:\n{file_path}\n\nОткрыть файл?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            )
-            if reply == QMessageBox.StandardButton.Yes:
-                os.startfile(file_path)
+            save_report(path, rows)
         except Exception as e:
-            QMessageBox.critical(self, "Ошибка", f"Не удалось сохранить:\n{e}")
+            QMessageBox.critical(
+                self, "Ошибка", f"Не удалось сохранить отчёт:\n{e}")
+            return
+        self.append_to_status(f"Отчёт сохранён: {path}")
+        reply = QMessageBox.question(
+            self, "Готово", f"Отчёт сохранён:\n{path}\n\nОткрыть файл?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        if reply == QMessageBox.StandardButton.Yes:
+            try:
+                os.startfile(path)
+            except Exception as e:
+                self.append_to_status(f"Не удалось открыть файл: {e}")

@@ -551,7 +551,9 @@ class AuthWindow(QWidget):
         super().__init__()
 
         self.setWindowTitle("zavuch 2 — Вход")
-        self.resize(920, 980)
+        _avail = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(900, int(_avail.width() * 0.9)),
+                    min(860, int(_avail.height() * 0.92)))
         self.setMinimumSize(760, 560)
 
         self.auth = None
@@ -586,19 +588,19 @@ class AuthWindow(QWidget):
     def _build_checking_screen(self) -> QWidget:
         widget = QWidget()
         layout = QVBoxLayout(widget)
-        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setContentsMargins(16, 16, 16, 16)
 
         title = QLabel("zavuch 2")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         title.setStyleSheet(
-            "font-size: 24px; font-weight: 700; color: #0f172a;"
+            "font-size: 20px; font-weight: 700; color: #0f172a;"
         )
 
         self.checking_label = QLabel("Проверяю сохранённую сессию...")
         self.checking_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.checking_label.setWordWrap(True)
         self.checking_label.setStyleSheet(
-            "color: #64748b; padding: 8px; font-size: 11pt;"
+            "color: #64748b; padding: 8px; font-size: 9.5pt;"
         )
 
         layout.addStretch()
@@ -614,12 +616,12 @@ class AuthWindow(QWidget):
 
         main_layout = QVBoxLayout(widget)
         main_layout.setContentsMargins(18, 14, 18, 14)
-        main_layout.setSpacing(10)
+        main_layout.setSpacing(6)
 
         title = QLabel("Вход в систему")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         title.setStyleSheet(
-            "font-size: 20px; font-weight: 700; color: #0f172a;"
+            "font-size: 17px; font-weight: 700; color: #0f172a;"
         )
         main_layout.addWidget(title)
 
@@ -631,10 +633,13 @@ class AuthWindow(QWidget):
         main_layout.addWidget(subtitle)
 
         columns = QHBoxLayout()
-        columns.setSpacing(12)
+        columns.setSpacing(7)
 
         columns.addWidget(self._build_ejd_column(), 1)
-        columns.addWidget(self._build_pdou_column(), 1)
+        # Колонка ПДОУ скрыта: ПДОУ вынесен в отдельное приложение.
+        # Виджет создаётся (на него ссылается остальной код окна), но
+        # в окно не добавляется и не показывается.
+        self._pdou_column_hidden = self._build_pdou_column()
 
         main_layout.addLayout(columns, 1)
 
@@ -643,12 +648,12 @@ class AuthWindow(QWidget):
 
         self.setStyleSheet("""
             QWidget {
-                font-size: 10pt;
+                font-size: 9pt;
                 color: #1e293b;
             }
 
             QLineEdit {
-                min-height: 30px;
+                min-height: 24px;
                 padding: 2px 7px;
                 border: 1px solid #cbd5e1;
                 border-radius: 5px;
@@ -660,7 +665,7 @@ class AuthWindow(QWidget):
             }
 
             QPushButton {
-                min-height: 28px;
+                min-height: 22px;
                 padding: 3px 9px;
                 border: 1px solid #cbd5e1;
                 border-radius: 5px;
@@ -791,11 +796,11 @@ class AuthWindow(QWidget):
         group = QGroupBox("ЭЖД")
         group.setStyleSheet("""
             QGroupBox {
-                font-size: 14pt;
+                font-size: 12pt;
                 font-weight: 700;
                 color: #1d4ed8;
                 border: 1px solid #93c5fd;
-                border-radius: 10px;
+                border-radius: 8px;
                 margin-top: 10px;
                 padding: 13px 12px 12px 12px;
                 background: #ffffff;
@@ -828,12 +833,12 @@ class AuthWindow(QWidget):
         layout.addWidget(self.ejd_status_label)
 
         self.ejd_enter_btn = QPushButton("Войти в ЭЖД")
-        self.ejd_enter_btn.setMinimumHeight(42)
+        self.ejd_enter_btn.setMinimumHeight(32)
         self.ejd_enter_btn.setStyleSheet("""
             QPushButton {
                 background-color: #16a34a;
                 color: white;
-                font-size: 11pt;
+                font-size: 9.5pt;
                 font-weight: 700;
                 border: none;
                 border-radius: 7px;
@@ -1029,7 +1034,7 @@ class AuthWindow(QWidget):
         layout.addWidget(self.ejd_password_edit)
 
         options_row = QHBoxLayout()
-        options_row.setSpacing(10)
+        options_row.setSpacing(6)
 
         self.ejd_show_pass_cb = QCheckBox("Показать пароль")
         self.ejd_show_pass_cb.stateChanged.connect(
@@ -1074,11 +1079,11 @@ class AuthWindow(QWidget):
         group = QGroupBox("ПДОУ")
         group.setStyleSheet("""
             QGroupBox {
-                font-size: 14pt;
+                font-size: 12pt;
                 font-weight: 700;
                 color: #7c3aed;
                 border: 1px solid #c4b5fd;
-                border-radius: 10px;
+                border-radius: 8px;
                 margin-top: 10px;
                 padding: 13px 12px 12px 12px;
                 background: #ffffff;
@@ -1111,7 +1116,7 @@ class AuthWindow(QWidget):
         layout.addWidget(self.pdou_status_label)
 
         self.pdou_import_btn = QPushButton("Импортировать ПДОУ-сессию")
-        self.pdou_import_btn.setMinimumHeight(42)
+        self.pdou_import_btn.setMinimumHeight(32)
         self.pdou_import_btn.setToolTip(
             "Импортировать JSON-токены или файл сессии ПДОУ."
         )
@@ -1119,7 +1124,7 @@ class AuthWindow(QWidget):
             QPushButton {
                 background-color: #8b5cf6;
                 color: white;
-                font-size: 11pt;
+                font-size: 9.5pt;
                 font-weight: 700;
                 border: none;
                 border-radius: 7px;

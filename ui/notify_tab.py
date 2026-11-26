@@ -11,6 +11,8 @@ from PySide6.QtWidgets import *
 from PySide6.QtCore import *
 from PySide6.QtGui import *
 from ui.console import ConsoleWidget
+import building_map
+from building_bar import BuildingBar
 from academic_calendar import AcademicCalendar
 from docx import Document
 from docx.shared import Pt, Inches, Cm
@@ -47,17 +49,17 @@ class StudentCheckBox(QCheckBox):
 # ============================================================
 TAB_STYLE = """
     QWidget {
-        font-size: 10pt;
+        font-size: 9pt;
         color: #1e293b;
     }
     QGroupBox {
-        font-size: 11pt;
+        font-size: 9.5pt;
         font-weight: 700;
         color: #0d9488;
         border: 1px solid #5eead4;
-        border-radius: 10px;
-        margin-top: 12px;
-        padding: 18px 14px 14px 14px;
+        border-radius: 8px;
+        margin-top: 9px;
+        padding: 12px 10px 8px 10px;
         background: #ffffff;
     }
     QGroupBox::title {
@@ -66,7 +68,7 @@ TAB_STYLE = """
         padding: 0 6px;
     }
     QLineEdit {
-        min-height: 30px;
+        min-height: 24px;
         padding: 2px 8px;
         border: 1px solid #cbd5e1;
         border-radius: 5px;
@@ -78,7 +80,7 @@ TAB_STYLE = """
         color: #94a3b8;
     }
     QPushButton {
-        min-height: 30px;
+        min-height: 24px;
         padding: 4px 12px;
         border: 1px solid #cbd5e1;
         border-radius: 5px;
@@ -94,21 +96,21 @@ TAB_STYLE = """
         border-color: #e2e8f0;
     }
     QComboBox {
-        min-height: 30px;
+        min-height: 24px;
         padding: 2px 8px;
         border: 1px solid #cbd5e1;
         border-radius: 5px;
         background: #ffffff;
     }
     QSpinBox, QDoubleSpinBox {
-        min-height: 30px;
+        min-height: 24px;
         padding: 2px 8px;
         border: 1px solid #cbd5e1;
         border-radius: 5px;
         background: #ffffff;
     }
     QDateEdit {
-        min-height: 30px;
+        min-height: 24px;
         padding: 2px 8px;
         border: 1px solid #cbd5e1;
         border-radius: 5px;
@@ -169,13 +171,13 @@ class NotifyTab(QWidget):
 
     def initUI(self):
         main_layout = QVBoxLayout(self)
-        main_layout.setSpacing(12)
-        main_layout.setContentsMargins(16, 14, 16, 14)
+        main_layout.setSpacing(7)
+        main_layout.setContentsMargins(10, 8, 10, 8)
 
         # === Заголовок ===
         title = QLabel("📨  Уведомления родителям")
         title.setStyleSheet(
-            "font-size: 16pt; font-weight: 700; color: #0f172a; padding: 2px 0 6px 0;"
+            "font-size: 13pt; font-weight: 700; color: #0f172a; padding: 2px 0 6px 0;"
         )
         main_layout.addWidget(title)
 
@@ -228,17 +230,17 @@ class NotifyTab(QWidget):
         period_group = QGroupBox("📅  Период уведомления")
         period_group.setStyleSheet("""
             QGroupBox {
-                font-size: 11pt; font-weight: 700;
+                font-size: 9.5pt; font-weight: 700;
                 color: #0369a1; border: 1px solid #7dd3fc;
-                border-radius: 10px; margin-top: 12px;
-                padding: 18px 14px 14px 14px; background: #ffffff;
+                border-radius: 8px; margin-top: 9px;
+                padding: 12px 10px 8px 10px; background: #ffffff;
             }
             QGroupBox::title {
                 subcontrol-origin: margin; left: 12px; padding: 0 6px;
             }
         """)
         period_layout = QHBoxLayout(period_group)
-        period_layout.setSpacing(10)
+        period_layout.setSpacing(6)
 
         period_layout.addWidget(QLabel("Период:"))
         self.period_combo = QComboBox()
@@ -294,7 +296,7 @@ class NotifyTab(QWidget):
 
         left_title = QLabel("👥  Ученики")
         left_title.setStyleSheet(
-            "font-size: 11pt; font-weight: 700; color: #0d9488; padding: 2px 0;"
+            "font-size: 9.5pt; font-weight: 700; color: #0d9488; padding: 2px 0;"
         )
         left_layout.addWidget(left_title)
 
@@ -332,6 +334,12 @@ class NotifyTab(QWidget):
         class_layout.addStretch()
         left_layout.addLayout(class_layout)
 
+        self.building_bar = BuildingBar(
+            auth_getter=lambda: getattr(self.main_window, 'auth', None))
+        self.building_bar.changed.connect(self._fill_class_combo)
+        self.building_bar.refreshed.connect(self._fill_class_combo)
+        left_layout.addWidget(self.building_bar)
+
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setMinimumHeight(300)
@@ -348,11 +356,11 @@ class NotifyTab(QWidget):
         right_widget = QWidget()
         right_layout = QVBoxLayout(right_widget)
         right_layout.setContentsMargins(8, 0, 0, 0)
-        right_layout.setSpacing(10)
+        right_layout.setSpacing(6)
 
         right_title = QLabel("⚙️  Параметры уведомления")
         right_title.setStyleSheet(
-            "font-size: 11pt; font-weight: 700; color: #0d9488; padding: 2px 0;"
+            "font-size: 9.5pt; font-weight: 700; color: #0d9488; padding: 2px 0;"
         )
         right_layout.addWidget(right_title)
 
@@ -489,7 +497,7 @@ class NotifyTab(QWidget):
         """)
         row5_layout = QHBoxLayout(row5)
         row5_layout.setContentsMargins(10, 4, 10, 4)
-        row5_layout.setSpacing(12)
+        row5_layout.setSpacing(7)
         self.include_absences = QCheckBox("Пропуски")
         self.include_absences.setChecked(True)
         row5_layout.addWidget(self.include_absences)
@@ -616,11 +624,11 @@ class NotifyTab(QWidget):
         button_layout.setContentsMargins(0, 4, 0, 0)
         button_layout.addStretch()
         self.create_btn = QPushButton("📄  Создать уведомления")
-        self.create_btn.setMinimumHeight(44)
+        self.create_btn.setMinimumHeight(32)
         self.create_btn.setMaximumWidth(320)
         self.create_btn.setEnabled(False)
         self.create_btn.setStyleSheet(
-            PRIMARY_BTN + "QPushButton { font-size: 12pt; }"
+            PRIMARY_BTN + "QPushButton { font-size: 10.5pt; }"
         )
         self.create_btn.clicked.connect(self.create_notifications)
         button_layout.addWidget(self.create_btn)
@@ -783,9 +791,10 @@ class NotifyTab(QWidget):
                     if level_files:
                         found_any = True
                         self.journals_by_level[level] = level_files
-                        for journal in level_files:
-                            display_name = f"{journal['class_name']} ({level})"
-                            self.class_combo.addItem(display_name, journal)
+        self._fill_class_combo()
+        self.building_bar.set_names([
+            j['class_name'] for lst in self.journals_by_level.values()
+            for j in lst])
         if found_any:
             self.log_signal.emit(
                 f"📊 Найдено журналов: {sum(len(v) for v in self.journals_by_level.values())}"
@@ -797,6 +806,28 @@ class NotifyTab(QWidget):
             self.log_signal.emit("⚠️ Журналы не найдены")
             self.set_class_controls_enabled(False)
         self.update_create_button()
+
+    def _fill_class_combo(self):
+        current = self.class_combo.currentData()
+        cur_path = current.get('path') if isinstance(current, dict) else None
+        self.class_combo.blockSignals(True)
+        self.class_combo.clear()
+        for level in sorted(self.journals_by_level):
+            for journal in self.journals_by_level[level]:
+                if not self.building_bar.matches(journal['class_name']):
+                    continue
+                self.class_combo.addItem(
+                    f"{journal['class_name']} ({level})", journal)
+        idx = 0
+        for i in range(self.class_combo.count()):
+            d = self.class_combo.itemData(i)
+            if cur_path and d and d.get('path') == cur_path:
+                idx = i
+                break
+        self.class_combo.setCurrentIndex(idx if self.class_combo.count() else -1)
+        self.class_combo.blockSignals(False)
+        if self.class_combo.count():
+            self.on_class_changed(self.class_combo.currentIndex())
 
     def on_class_changed(self, index):
         if index < 0:

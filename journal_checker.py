@@ -6,6 +6,7 @@ from openpyxl.styles import Alignment, Font, PatternFill, Border, Side
 from openpyxl.utils import get_column_letter
 from collections import defaultdict
 
+from grade_rules import current_rules
 from academic_calendar import AcademicCalendar  # Добавляем импорт
 
 
@@ -160,14 +161,8 @@ class JournalChecker:
         """Определяет итоговую отметку по среднему баллу"""
         if avg_mark == 0:
             return 'НПА'
-        elif avg_mark < 2.6:
-            return 'А/З'
-        elif avg_mark < 3.6:
-            return 3
-        elif avg_mark < 4.6:
-            return 4
-        else:
-            return 5
+        # границы задаются в «Настройках»
+        return current_rules().period_mark(avg_mark) or 'А/З'
 
     def parse_mark_cell(self, cell_value):
         """
@@ -492,7 +487,8 @@ class JournalChecker:
                     comments.append('Нет отметок')
                 elif agg['marks_count_clear'] < agg['min_marks_required'] and agg['min_marks_required'] > 0:
                     comments.append(f'Не хватает отметок: {agg["min_marks_required"] - agg["marks_count_clear"]}')
-                elif avg_mark < 2.6 and agg['marks_count'] > 0:
+                elif (current_rules().period_mark(avg_mark) is None
+                      and agg['marks_count'] > 0):
                     comments.append('Выходит А/З')
 
                 if comments:

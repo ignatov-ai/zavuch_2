@@ -12,6 +12,8 @@ from PySide6.QtWidgets import *
 from PySide6.QtCore import *
 from PySide6.QtGui import *
 from ui.console import ConsoleWidget
+import building_map
+from building_bar import BuildingBar
 
 
 # ============================================================
@@ -19,17 +21,17 @@ from ui.console import ConsoleWidget
 # ============================================================
 TAB_STYLE = """
     QWidget {
-        font-size: 10pt;
+        font-size: 9pt;
         color: #1e293b;
     }
     QGroupBox {
-        font-size: 11pt;
+        font-size: 9.5pt;
         font-weight: 700;
         color: #c2410c;
         border: 1px solid #fdba74;
-        border-radius: 10px;
-        margin-top: 12px;
-        padding: 18px 14px 14px 14px;
+        border-radius: 8px;
+        margin-top: 9px;
+        padding: 12px 10px 8px 10px;
         background: #ffffff;
     }
     QGroupBox::title {
@@ -38,7 +40,7 @@ TAB_STYLE = """
         padding: 0 6px;
     }
     QLineEdit {
-        min-height: 30px;
+        min-height: 24px;
         padding: 2px 8px;
         border: 1px solid #cbd5e1;
         border-radius: 5px;
@@ -50,7 +52,7 @@ TAB_STYLE = """
         color: #94a3b8;
     }
     QPushButton {
-        min-height: 30px;
+        min-height: 24px;
         padding: 4px 12px;
         border: 1px solid #cbd5e1;
         border-radius: 5px;
@@ -66,14 +68,14 @@ TAB_STYLE = """
         border-color: #e2e8f0;
     }
     QComboBox {
-        min-height: 30px;
+        min-height: 24px;
         padding: 2px 8px;
         border: 1px solid #cbd5e1;
         border-radius: 5px;
         background: #ffffff;
     }
     QDateEdit {
-        min-height: 30px;
+        min-height: 24px;
         padding: 2px 8px;
         border: 1px solid #cbd5e1;
         border-radius: 5px;
@@ -150,13 +152,13 @@ class MissingTab(QWidget):
 
     def initUI(self):
         main_layout = QVBoxLayout(self)
-        main_layout.setSpacing(12)
-        main_layout.setContentsMargins(16, 14, 16, 14)
+        main_layout.setSpacing(7)
+        main_layout.setContentsMargins(10, 8, 10, 8)
 
         # === Заголовок ===
         title = QLabel("📊  Пропуски занятий")
         title.setStyleSheet(
-            "font-size: 16pt; font-weight: 700; color: #0f172a; padding: 2px 0 6px 0;"
+            "font-size: 13pt; font-weight: 700; color: #0f172a; padding: 2px 0 6px 0;"
         )
         main_layout.addWidget(title)
 
@@ -195,12 +197,18 @@ class MissingTab(QWidget):
         selector_layout.addWidget(self.student_combo, 0, 5)
         selector_layout.setColumnStretch(5, 1)
 
+        self.building_bar = BuildingBar(
+            auth_getter=lambda: self.auth)
+        self.building_bar.changed.connect(self._refill_classes)
+        self.building_bar.refreshed.connect(self._refill_classes)
+        selector_layout.addWidget(self.building_bar, 2, 0, 1, 6)
+
         # --- Строка 2: Период (с / по) ---
         selector_layout.addWidget(QLabel("Период с:"), 1, 0)
         self.start_date_edit = QDateEdit()
         self.start_date_edit.setCalendarPopup(True)
         self.start_date_edit.setDisplayFormat("dd.MM.yyyy")
-        self.start_date_edit.setMinimumHeight(32)
+        self.start_date_edit.setMinimumHeight(26)
         self.start_date_edit.setMinimumWidth(130)
 
         today = datetime.now()
@@ -215,7 +223,7 @@ class MissingTab(QWidget):
         self.end_date_edit = QDateEdit()
         self.end_date_edit.setCalendarPopup(True)
         self.end_date_edit.setDisplayFormat("dd.MM.yyyy")
-        self.end_date_edit.setMinimumHeight(32)
+        self.end_date_edit.setMinimumHeight(26)
         self.end_date_edit.setMinimumWidth(130)
         self.end_date_edit.setDate(QDate.currentDate())
         selector_layout.addWidget(self.end_date_edit, 1, 3)
@@ -237,14 +245,14 @@ class MissingTab(QWidget):
             btn = QPushButton(code)
             btn.setToolTip(tooltip)
             btn.setMaximumWidth(60)
-            btn.setMinimumHeight(30)
+            btn.setMinimumHeight(26)
             btn.setStyleSheet(f"""
                 QPushButton {{
                     background: {bg};
                     color: {color};
                     border: 1px solid {color}40;
                     font-weight: 700;
-                    font-size: 10pt;
+                    font-size: 9pt;
                 }}
                 QPushButton:hover {{
                     background: {color};
@@ -262,9 +270,9 @@ class MissingTab(QWidget):
         # --- Строка 3: Кнопка загрузки ---
         self.load_btn = QPushButton("📥  Загрузить пропуски")
         self.load_btn.setEnabled(False)
-        self.load_btn.setMinimumHeight(40)
+        self.load_btn.setMinimumHeight(30)
         self.load_btn.setStyleSheet(
-            PRIMARY_BTN + "QPushButton { font-size: 11pt; }"
+            PRIMARY_BTN + "QPushButton { font-size: 9.5pt; }"
         )
         self.load_btn.clicked.connect(self.load_missing_data)
         selector_layout.addWidget(self.load_btn, 2, 0, 1, 2)
@@ -283,12 +291,12 @@ class MissingTab(QWidget):
         info_group = QGroupBox("👤  Информация об ученике")
         info_group.setStyleSheet("""
             QGroupBox {
-                font-size: 11pt; font-weight: 700;
+                font-size: 9.5pt; font-weight: 700;
                 color: #0f172a;
                 border: 1px solid #cbd5e1;
-                border-radius: 10px;
-                margin-top: 12px;
-                padding: 18px 14px 14px 14px;
+                border-radius: 8px;
+                margin-top: 9px;
+                padding: 12px 10px 8px 10px;
                 background: #f8fafc;
             }
             QGroupBox::title {
@@ -299,7 +307,7 @@ class MissingTab(QWidget):
         info_layout = QHBoxLayout(info_group)
         self.student_info_label = QLabel("Ученик не выбран")
         self.student_info_label.setStyleSheet(
-            "font-size: 12pt; font-weight: 700; color: #0f172a;"
+            "font-size: 10.5pt; font-weight: 700; color: #0f172a;"
         )
         info_layout.addWidget(self.student_info_label)
 
@@ -311,7 +319,7 @@ class MissingTab(QWidget):
             border-radius: 6px;
             padding: 6px 12px;
             font-weight: 700;
-            font-size: 10.5pt;
+            font-size: 9.5pt;
         """)
         info_layout.addWidget(self.total_missing_label)
         info_layout.addStretch()
@@ -320,7 +328,7 @@ class MissingTab(QWidget):
         # === ТАБЛИЦА ПРЕДМЕТОВ ===
         subjects_label = QLabel("📚  Пропуски по предметам:")
         subjects_label.setStyleSheet(
-            "font-size: 11pt; font-weight: 700; color: #c2410c; padding: 4px 0;"
+            "font-size: 9.5pt; font-weight: 700; color: #c2410c; padding: 4px 0;"
         )
         main_layout.addWidget(subjects_label)
 
@@ -432,6 +440,7 @@ class MissingTab(QWidget):
         for level in levels:
             self.level_combo.addItem(f"{level} класс", level)
         self.set_controls_enabled(True)
+        self.building_bar.set_names([c["name"] for c in self.classes_list])
         self.log_signal.emit(f"✅ Загружено классов: {len(self.classes_list)}")
 
     def on_level_changed(self, index):
@@ -448,9 +457,13 @@ class MissingTab(QWidget):
             return
         filtered_classes = [
             c for c in self.classes_list if c["level"] == level_data
+            and self.building_bar.matches(c["name"])
         ]
         for class_info in filtered_classes:
             self.class_combo.addItem(class_info["name"], class_info)
+
+    def _refill_classes(self):
+        self.on_level_changed(self.level_combo.currentIndex())
 
     def on_class_changed(self, index):
         self.student_combo.clear()
@@ -471,18 +484,15 @@ class MissingTab(QWidget):
         )
         from collector import MarksDataCollector
         collector = MarksDataCollector(self.auth)
-        groups = collector.get_groups_for_class(class_info["id"])
-        if groups:
-            students = collector.get_students_for_group(
-                groups[0]["id"], class_info["id"]
-            )
-            if students:
-                self.student_combo.clear()
-                for student in students:
-                    full_name = self._get_student_full_name(student)
-                    self.student_combo.addItem(full_name, student)
-                self.log_signal.emit(f"✅ Загружено учеников: {len(students)}")
-                return
+        students = collector.get_students_for_class(class_info["id"])
+        if students:
+            students.sort(key=self._get_student_full_name)
+            self.student_combo.clear()
+            for student in students:
+                full_name = self._get_student_full_name(student)
+                self.student_combo.addItem(full_name, student)
+            self.log_signal.emit(f"✅ Загружено учеников: {len(students)}")
+            return
         self.student_combo.clear()
         self.student_combo.addItem("Не удалось загрузить учеников", None)
         self.log_signal.emit("⚠️ Не удалось загрузить список учеников")
@@ -761,8 +771,10 @@ class MissingTab(QWidget):
                 writer = csv.writer(f, delimiter=';')
                 writer.writerow([
                     "Класс", "ФИО ученика", "Дата", "Предмет",
-                    "Учитель", "Тема урока", "Причина пропуска"
+                    "Учитель", "Тема урока", "Причина пропуска", "Корпус"
                 ])
+                _cls = self.selected_class["name"] if self.selected_class else ""
+                _bld = building_map.code_for(_cls)
                 for item in self.missing_data:
                     writer.writerow([
                         self.selected_class["name"] if self.selected_class else "",
@@ -772,6 +784,7 @@ class MissingTab(QWidget):
                         item["teacher"],
                         item["topic"],
                         item["reason"],
+                        _bld,
                     ])
             self.log_signal.emit(f"✅ CSV экспортирован: {file_path}")
             QMessageBox.information(
@@ -847,6 +860,7 @@ class MissingTab(QWidget):
             }
             for col_letter, width in col_widths.items():
                 ws.column_dimensions[col_letter].width = width
+            building_map.excel_add_column(ws)
             ws.auto_filter.ref = ws.dimensions
             ws.freeze_panes = 'A2'
 

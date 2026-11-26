@@ -8,6 +8,9 @@ from PySide6.QtGui import *
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+import building_map
+from grade_rules import current_rules
+from building_bar import BuildingBar
 
 
 # ============================================================
@@ -15,17 +18,17 @@ from openpyxl.utils import get_column_letter
 # ============================================================
 TAB_STYLE = """
     QWidget {
-        font-size: 10pt;
+        font-size: 9pt;
         color: #1e293b;
     }
     QGroupBox {
-        font-size: 11pt;
+        font-size: 9.5pt;
         font-weight: 700;
         color: #1d4ed8;
         border: 1px solid #93c5fd;
-        border-radius: 10px;
-        margin-top: 12px;
-        padding: 18px 14px 14px 14px;
+        border-radius: 8px;
+        margin-top: 9px;
+        padding: 12px 10px 8px 10px;
         background: #ffffff;
     }
     QGroupBox::title {
@@ -34,7 +37,7 @@ TAB_STYLE = """
         padding: 0 6px;
     }
     QLineEdit {
-        min-height: 30px;
+        min-height: 24px;
         padding: 2px 8px;
         border: 1px solid #cbd5e1;
         border-radius: 5px;
@@ -42,7 +45,7 @@ TAB_STYLE = """
     }
     QLineEdit:focus { border: 1px solid #3b82f6; }
     QPushButton {
-        min-height: 30px;
+        min-height: 24px;
         padding: 4px 12px;
         border: 1px solid #cbd5e1;
         border-radius: 5px;
@@ -59,7 +62,7 @@ TAB_STYLE = """
     QCheckBox { color: #334155; spacing: 6px; }
     QCheckBox::indicator { width: 16px; height: 16px; }
     QComboBox {
-        min-height: 28px;
+        min-height: 22px;
         padding: 2px 8px;
         border: 1px solid #cbd5e1;
         border-radius: 5px;
@@ -137,13 +140,13 @@ class CheckResultsTab10_11(QWidget):
 
     def initUI(self):
         main_layout = QVBoxLayout(self)
-        main_layout.setSpacing(12)
-        main_layout.setContentsMargins(16, 14, 16, 14)
+        main_layout.setSpacing(7)
+        main_layout.setContentsMargins(10, 8, 10, 8)
 
         # Заголовок
         title = QLabel("🎯  Проверка итоговых отметок (10-11 классы)")
         title.setStyleSheet(
-            "font-size: 16pt; font-weight: 700; color: #0f172a; padding: 2px 0 4px 0;"
+            "font-size: 13pt; font-weight: 700; color: #0f172a; padding: 2px 0 4px 0;"
         )
         main_layout.addWidget(title)
 
@@ -185,8 +188,8 @@ class CheckResultsTab10_11(QWidget):
         scroll.setMaximumHeight(140)
         self.classes_widget = QWidget()
         self.classes_layout = QHBoxLayout(self.classes_widget)
-        self.classes_layout.setSpacing(12)
-        self.classes_layout.setContentsMargins(12, 8, 12, 8)
+        self.classes_layout.setSpacing(7)
+        self.classes_layout.setContentsMargins(8, 6, 8, 6)
         self.classes_layout.setAlignment(Qt.AlignmentFlag.AlignLeft)
         scroll.setWidget(self.classes_widget)
         settings_layout.addWidget(scroll, 1, 1)
@@ -210,14 +213,20 @@ class CheckResultsTab10_11(QWidget):
         self.deselect_all_classes_btn = QPushButton("✗  Снять все")
         self.deselect_all_classes_btn.clicked.connect(self.deselect_all_classes)
         class_buttons_layout.addWidget(self.deselect_all_classes_btn)
+        self.building_bar = BuildingBar(
+            auth_getter=lambda: getattr(self.main_window, 'auth', None))
+        self.building_bar.set_selected_provider(self._selected_class_names)
+        self.building_bar.toggled.connect(self._on_building_toggled)
+        self.building_bar.refreshed.connect(self._refresh_building_names)
+        class_buttons_layout.addWidget(self.building_bar)
         class_buttons_layout.addStretch()
         settings_layout.addWidget(class_buttons_widget, 2, 1)
 
         # Кнопка проверки
         self.check_btn = QPushButton("🔍  Проверить итоговые отметки (10-11 классы)")
         self.check_btn.setEnabled(False)
-        self.check_btn.setMinimumHeight(42)
-        self.check_btn.setStyleSheet(PRIMARY_BTN + "QPushButton { font-size: 11pt; }")
+        self.check_btn.setMinimumHeight(32)
+        self.check_btn.setStyleSheet(PRIMARY_BTN + "QPushButton { font-size: 9.5pt; }")
         self.check_btn.clicked.connect(self.check_results)
         settings_layout.addWidget(self.check_btn, 3, 0, 1, 2)
 
@@ -225,7 +234,7 @@ class CheckResultsTab10_11(QWidget):
         export_widget = QWidget()
         export_layout = QHBoxLayout(export_widget)
         export_layout.setContentsMargins(0, 0, 0, 0)
-        export_layout.setSpacing(10)
+        export_layout.setSpacing(6)
         self.export_excel_btn = QPushButton("📊  Экспорт в Excel")
         self.export_excel_btn.setEnabled(False)
         self.export_excel_btn.setStyleSheet(SUCCESS_BTN)
@@ -240,17 +249,17 @@ class CheckResultsTab10_11(QWidget):
         filter_group = QGroupBox("🔎  Фильтры")
         filter_group.setStyleSheet("""
             QGroupBox {
-                font-size: 11pt; font-weight: 700;
+                font-size: 9.5pt; font-weight: 700;
                 color: #0369a1; border: 1px solid #7dd3fc;
-                border-radius: 10px; margin-top: 12px;
-                padding: 18px 14px 14px 14px; background: #ffffff;
+                border-radius: 8px; margin-top: 9px;
+                padding: 12px 10px 8px 10px; background: #ffffff;
             }
             QGroupBox::title {
                 subcontrol-origin: margin; left: 12px; padding: 0 6px;
             }
         """)
         filter_layout = QHBoxLayout(filter_group)
-        filter_layout.setSpacing(10)
+        filter_layout.setSpacing(6)
         filter_layout.setContentsMargins(10, 6, 10, 10)
 
         filter_layout.addWidget(QLabel("Класс:"))
@@ -315,7 +324,7 @@ class CheckResultsTab10_11(QWidget):
         self.status_label = QLabel("Готов к работе")
         self.status_label.setStyleSheet("""
             color: #1e40af; background: #eff6ff;
-            border-radius: 6px; padding: 7px 10px;
+            border-radius: 6px; padding: 4px 8px;
             font-weight: 600;
         """)
         main_layout.addWidget(self.status_label)
@@ -375,6 +384,7 @@ class CheckResultsTab10_11(QWidget):
         except Exception as e:
             self.append_to_status(f"Ошибка сканирования: {str(e)}")
 
+        self._refresh_building_names()
         if found_any:
             self.classes_layout.addStretch()
             self.append_to_status(f"Найдено классов: {len(self.class_checkboxes)}")
@@ -382,6 +392,31 @@ class CheckResultsTab10_11(QWidget):
         else:
             self.append_to_status("Журналы 10-11 классов не найдены")
             self.check_btn.setEnabled(False)
+
+    # ---------- корпуса ----------
+    def _selected_class_names(self):
+        out = set()
+        for cb in self.class_checkboxes:
+            if cb.isChecked():
+                jd = cb.property('journal_data')
+                if jd:
+                    out.add(jd['class_name'])
+        return out
+
+    def _refresh_building_names(self):
+        names = []
+        for cb in self.class_checkboxes:
+            jd = cb.property('journal_data')
+            if jd:
+                names.append(jd['class_name'])
+        self.building_bar.set_names(names)
+
+    def _on_building_toggled(self, code, select, names):
+        wanted = {building_map.norm(n) for n in names}
+        for cb in self.class_checkboxes:
+            jd = cb.property('journal_data')
+            if jd and building_map.norm(jd['class_name']) in wanted:
+                cb.setChecked(select)
 
     def select_all_classes(self):
         for cb in self.class_checkboxes:
@@ -403,6 +438,8 @@ class CheckResultsTab10_11(QWidget):
     def update_check_button(self):
         has_selected = len(self.get_selected_classes()) > 0
         self.check_btn.setEnabled(has_selected)
+        if hasattr(self, 'building_bar'):
+            self.building_bar.sync()
 
     # ================================================================
     # Запуск проверки
@@ -666,24 +703,11 @@ class CheckResultsTab10_11(QWidget):
         return marks
 
     def _get_expected_period_mark(self, avg_float):
-        if avg_float >= 4.6:
-            return 5
-        elif avg_float >= 3.6:
-            return 4
-        elif avg_float >= 2.6:
-            return 3
-        else:
-            return 'А/З'
+        # границы задаются в «Настройках»; 2 — балл не дотягивает до «3»
+        return current_rules().period_mark(avg_float) or 2
 
     def _get_expected_year_mark(self, avg_float):
-        if avg_float >= 4.5:
-            return 5
-        elif avg_float >= 3.5:
-            return 4
-        elif avg_float >= 2.5:
-            return 3
-        else:
-            return 2
+        return current_rules().year_mark(avg_float)
 
     def _safe_to_int_mark(self, val):
         if val is None:
@@ -904,6 +928,7 @@ class CheckResultsTab10_11(QWidget):
                     cell.fill = PatternFill(
                         start_color="EFF6FF", end_color="EFF6FF", fill_type="solid"
                     )
+        building_map.excel_add_column(ws)
         wb.save(file_path)
         self.last_export_path = file_path
 

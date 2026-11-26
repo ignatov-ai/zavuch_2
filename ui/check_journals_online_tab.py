@@ -5,9 +5,17 @@
 
 Логика:
   • Отметки — /core/api/marks по group_ids класса.
-  • Пропуски — /core/api/attendances без group_ids (по параллели),
-    фильтр по ученикам класса, затем для каждой пары (student, date)
-    запрос /reports/api/missing/by_student/json — оттуда берём subject_name.
+  • Ученики — school.mos.ru (при отказе — старый портал).
+  • Переведённый из другого класса или подгруппы: учитываются и отметки из
+    прежних групп по предмету (на портале их показывает значок «глаз») — в
+    числе отметок, среднем балле и КР. Пропуски из другого класса не входят.
+  • Пропуски — /core/api/attendances с group_ids журнала (так же, как делает
+    сам портал), постранично по 50. Запись: student_profile_id,
+    schedule_lesson_id, date, absence_reason_id, nonattendance_reason_id.
+    «б» — пропуск с причиной «болезнь» (nonattendance_reason_id из
+    SICK_NONATTENDANCE_IDS_DEFAULT, по умолчанию 6; уточняется по справочнику
+    портала), остальные — «н». Считаются уникальные пары (ученик, урок);
+    отчёт missing/by_student больше не используется.
   • Уроки/нед — teachers[0].max_hours, fallback — учебный план.
   • КР — по КТП (/jersey/api/lesson_plans): is_test_planned=true
     и «Контрольная работа» в названии.
@@ -19,6 +27,8 @@
 """
 import json
 import os
+import time
+from concurrent.futures import ThreadPoolExecutor
 from collections import defaultdict
 from datetime import datetime
 from PySide6.QtWidgets import (
@@ -35,6 +45,11 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from paths import SETTINGS_FILE
+from ui.class_picker import ClassPicker, buildings_summary
+import building_map
+from grade_rules import current_rules, round2
+import final_results
+from school_api import SchoolApi
 
 
 # ============================================================
@@ -197,7 +212,7 @@ class CollapsibleSection(QWidget):
 
         self._header_btn = QToolButton()
         self._header_btn.setToolButtonStyle(
-            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+            Qt.ToolButtonStyle.ToolButtonTextOnly
         )
         self._header_btn.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
@@ -211,9 +226,9 @@ class CollapsibleSection(QWidget):
                 border: 1px solid {accent_border};
                 border-radius: 8px;
                 background-color: {accent_bg};
-                padding: 9px 14px;
+                padding: 5px 10px;
                 font-weight: 700;
-                font-size: 11pt;
+                font-size: 9.5pt;
                 color: {accent_color};
                 text-align: left;
             }}
@@ -241,7 +256,7 @@ class CollapsibleSection(QWidget):
             }}
         """)
         self._content_layout = QVBoxLayout(self._content)
-        self._content_layout.setContentsMargins(14, 12, 14, 14)
+        self._content_layout.setContentsMargins(10, 8, 10, 8)
         self._content_layout.setSpacing(8)
         main_layout.addWidget(self._content)
 
@@ -298,7 +313,7 @@ class OnlineClassesLoadThread(QThread):
             collector = MarksDataCollector(self.auth)
             self.log.emit("[Online] Загружаю список классов...")
             classes = collector.get_classes() or []
-            classes = [c for c in classes if 5 <= c.get("level", 0) <= 11]
+            classes = [c for c in classes if 1 <= c.get("level", 0) <= 11]
             self.log.emit(f"[Online] Получено классов: {len(classes)}")
             self.finished.emit(classes)
         except Exception as e:
@@ -316,6 +331,7 @@ class OnlineCheckJournalsThread(QThread):
     finished = Signal(int)
     error = Signal(str)
     log = Signal(str)
+    incomplete = Signal(list)        # что не удалось учесть
 
     def __init__(self, auth, selected_classes, period_start, period_end,
                  curriculum_data, academic_year_id):
@@ -361,58 +377,146 @@ class OnlineCheckJournalsThread(QThread):
             page += 1
         return all_marks
 
-    def _fetch_attendances_by_parallel(self, class_level_id,
-                                       start_str, end_str):
-        """
-        Пропуски по всей параллели (без group_ids).
-        Возвращает плоский список.
-        """
-        all_attendances = []
-        page = 1
-        per_page = 1000
-        while True:
-            params = {
-                "academic_year_id": self.academic_year_id,
-                "class_level_id": class_level_id,
-                "start_at": start_str,
-                "stop_at": end_str,
-                "page": page,
-                "per_page": per_page,
-                "pid": self.auth.pid,
-            }
-            try:
-                data = self.auth.fetch("core/api/attendances",
-                                       params=params) or []
-            except Exception as e:
-                self.log.emit(f"[Online] ❌ /core/api/attendances: {e}")
-                break
-            if not data:
-                break
-            all_attendances.extend(data)
-            if len(data) < per_page:
-                break
-            page += 1
-        return all_attendances
+    # Причина «болезнь». По данным портала: у пропусков «по болезни»
+    # absence_reason_id=1 и nonattendance_reason_id=6; пропуски без причины
+    # (absence_reason_id=2) в журнале отображаются как «н». Если справочник
+    # портала доступен — id берутся по названию («болез»).
+    SICK_NONATTENDANCE_IDS_DEFAULT = {6}
 
-    def _fetch_missing_by_student(self, student_id, date_str):
-        """Детализация пропусков ученика за день — с subject_name."""
-        try:
-            data = self.auth.fetch(
-                "https://dnevnik.mos.ru/reports/api/missing/by_student/json",
-                params={
-                    "date": date_str,
-                    "pid": self.auth.pid,
-                    "student_id": student_id,
-                }
-            )
-            if isinstance(data, list):
+    def _load_sick_reason_ids(self):
+        """-> (sick_absence_ids, sick_nonattendance_ids)."""
+        sick_abs, sick_na = set(), set()
+        for endpoint, target in (("core/api/absence_reasons", sick_abs),
+                                 ("core/api/nonattendance_reasons", sick_na)):
+            try:
+                data = self.auth.fetch(endpoint, params={"pid": self.auth.pid})
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                data = data.get("items") or []
+            if not isinstance(data, list) or not data:
+                self.log.emit(f"[Online] справочник {endpoint}: недоступен")
+                continue
+            names = []
+            for r in data:
+                if not isinstance(r, dict):
+                    continue
+                nm = str(r.get("name") or r.get("short_name") or "")
+                names.append(f"{r.get('id')}={nm}")
+                if "болез" in nm.lower():
+                    target.add(r.get("id"))
+            self.log.emit(f"[Online] справочник {endpoint}: {', '.join(names)}")
+        if not sick_na:
+            sick_na = set(self.SICK_NONATTENDANCE_IDS_DEFAULT)
+        return sick_abs, sick_na
+
+    ATT_PER_PAGE = 50        # сервер отдаёт не больше 50 записей на страницу
+    ATT_PAGES_AHEAD = 3      # сколько страниц одной группы грузим одновременно
+    ATT_MAX_PAGES = 300
+    WORKERS = 8
+
+    def _get_json(self, endpoint, params, retries=2):
+        """auth.fetch с повтором: при сбое он возвращает None."""
+        for attempt in range(retries + 1):
+            try:
+                data = self.auth.fetch(endpoint, params=params)
+            except Exception:
+                data = None
+            if data is not None:
                 return data
-        except Exception as e:
-            self.log.emit(
-                f"[Online] ❌ missing/by_student "
-                f"({student_id}, {date_str}): {e}"
-            )
-        return []
+            if attempt < retries:
+                time.sleep(0.4 * (attempt + 1))
+        return None
+
+    def _att_params(self, ids_param, class_level_id, start_str, end_str, page):
+        return {
+            "academic_year_id": self.academic_year_id,
+            "class_level_id": class_level_id,
+            "group_ids": ids_param,
+            "start_at": start_str,
+            "stop_at": end_str,
+            "page": page,
+            "per_page": self.ATT_PER_PAGE,
+            "pid": self.auth.pid,
+        }
+
+    def _prefetch_attendances(self, pool, scopes, class_level_id,
+                              start_str, end_str):
+        """
+        Параллельно загружает пропуски для набора областей (scope = набор
+        group_ids) и кладёт в кэш. Конец определяем по пустой странице или
+        по отсутствию новых id (а не по len(data) < per_page: сервер отдаёт
+        не больше 50 записей на страницу). Страницы одной области грузятся
+        пачками по ATT_PAGES_AHEAD, разные области — одновременно.
+        """
+        cache = self.__dict__.get("_att_cache")
+        if cache is None:
+            cache = self._att_cache = {}
+        state = {}
+        for scope in scopes:
+            key = (tuple(sorted(scope)), start_str, end_str)
+            if key in cache or key in state:
+                continue
+            state[key] = {"ids": ",".join(str(g) for g in key[0]),
+                          "seen": set(), "out": [], "next": 1,
+                          "done": False}
+
+        while self._is_running:
+            active = [(k, st) for k, st in state.items() if not st["done"]]
+            if not active:
+                break
+            futures = []
+            for k, st in active:
+                for pg in range(st["next"], st["next"] + self.ATT_PAGES_AHEAD):
+                    futures.append((k, pg, pool.submit(
+                        self._get_json, "core/api/attendances",
+                        self._att_params(st["ids"], class_level_id,
+                                         start_str, end_str, pg))))
+            results = defaultdict(dict)
+            for k, pg, fut in futures:
+                results[k][pg] = fut.result()
+            for k, st in active:
+                for pg in sorted(results[k]):
+                    data = results[k][pg]
+                    if data is None:
+                        if pg == 1:
+                            self.log.emit(
+                                f"[Online] ⚠ /core/api/attendances (группы "
+                                f"{st['ids']}): нет ответа — пропуски не "
+                                f"загружены")
+                        else:
+                            self.log.emit(
+                                f"[Online] ⚠ /core/api/attendances (группы "
+                                f"{st['ids']}), стр. {pg}: нет ответа")
+                        st["done"] = True
+                        break
+                    if isinstance(data, dict):
+                        data = data.get("items") or []
+                    new = [r for r in data if isinstance(r, dict)
+                           and r.get("id") not in st["seen"]]
+                    if not new:
+                        st["done"] = True
+                        break
+                    st["seen"].update(r.get("id") for r in new)
+                    st["out"].extend(new)
+                    st["next"] = pg + 1
+                    if st["next"] > self.ATT_MAX_PAGES:
+                        st["done"] = True
+                        break
+        for key, st in state.items():
+            cache[key] = st["out"]
+
+    def _fetch_attendances(self, group_ids, class_level_id,
+                           start_str, end_str):
+        """Пропуски области из кэша (при промахе — загрузка в одном потоке)."""
+        key = (tuple(sorted(group_ids)), start_str, end_str)
+        cache = self.__dict__.get("_att_cache") or {}
+        if key not in cache:
+            with ThreadPoolExecutor(max_workers=self.ATT_PAGES_AHEAD) as pool:
+                self._prefetch_attendances(pool, [group_ids], class_level_id,
+                                           start_str, end_str)
+            cache = self._att_cache
+        return cache[key]
 
     def _fetch_lesson_plans(self, group_ids):
         ids_param = ",".join(str(g) for g in group_ids)
@@ -478,6 +582,39 @@ class OnlineCheckJournalsThread(QThread):
 
         return ktp_map
 
+    def _fetch_previous(self, api, auth, previous, ktp_map, y1):
+        """
+        Отметки учеников из прежних групп за выбранный период. Темы КР этих
+        групп дописываются в ktp_map. Возвращает (отметки, множество
+        (предмет, ID ученика), у которых отметки не загрузились).
+        """
+        jobs = []
+        for key, old_groups in previous.items():
+            for gid, (begin, end, _) in old_groups.items():
+                begin = max(begin, self.period_start.date())
+                end = min(end, self.period_end.date())
+                if begin <= end:
+                    jobs.append((key, gid, begin, end))
+        marks, missed = [], set()
+        if not jobs:
+            return marks, missed
+        with ThreadPoolExecutor(max_workers=self.WORKERS) as pool:
+            f_plans = pool.submit(self._fetch_lesson_plans,
+                                  sorted({job[1] for job in jobs}, key=str))
+            futures = [
+                (key, pool.submit(final_results.load_previous_marks, api,
+                                  auth, gid, key[1], begin, end, y1))
+                for key, gid, begin, end in jobs]
+            for key, future in futures:
+                data, _ = future.result()
+                if data is None:
+                    missed.add(key)
+                else:
+                    marks.extend(m for m in data if not m.get("deleted_by"))
+            for gid, names in f_plans.result().items():
+                ktp_map[gid].update(names)
+        return marks, missed
+
     # ------------------------------------------------------------
     # Основной цикл
     # ------------------------------------------------------------
@@ -490,6 +627,10 @@ class OnlineCheckJournalsThread(QThread):
 
             total = len(self.selected_classes)
             rows = 0
+            api = SchoolApi(collector.auth)
+            y1 = final_results.year_start(self.academic_year_id)
+            problems = []
+            old_students = False     # были ли ученики со старого портала
 
             start_str = self.period_start.strftime("%d.%m.%Y")
             end_str = self.period_end.strftime("%d.%m.%Y")
@@ -534,70 +675,78 @@ class OnlineCheckJournalsThread(QThread):
 
                 request_group_ids = list(request_group_ids)
 
-                # === Список учеников класса (для фильтрации attendances) ===
-                # Возьмём учеников по любой группе класса — этого достаточно
-                # для множества profile_id.
-                students_ids = set()
-                for g in valid_groups:
-                    try:
-                        st = collector.get_students_for_group(g["id"],
-                                                               class_id) or []
-                    except Exception:
-                        st = []
-                    for s in st:
-                        sid = s.get("id")
-                        if sid is not None:
-                            students_ids.add(sid)
-                    if students_ids:
-                        # если уже набрали — не тянем ещё раз
-                        break
-
-                marks = self._fetch_marks(request_group_ids,
+                # Всё, что нужно классу, грузим параллельно: отметки, КТП,
+                # ученики групп и пропуски (только для групп, которые будут
+                # обрабатываться — «Математика» 7–11 пропускается).
+                work_groups = [
+                    g for g in valid_groups
+                    if not (class_level >= 7 and (
+                        g.get("subject_name") or g.get("name", "") or ""
+                    ).strip().lower() == "математика")
+                ]
+                with ThreadPoolExecutor(max_workers=self.WORKERS) as pool:
+                    f_marks = pool.submit(self._fetch_marks,
+                                          request_group_ids,
                                           start_str, end_str)
-                ktp_map = self._fetch_lesson_plans(request_group_ids)
+                    f_plans = pool.submit(self._fetch_lesson_plans,
+                                          request_group_ids)
+                    f_students = {
+                        g["id"]: pool.submit(final_results.load_students, api,
+                                             collector.auth, g["id"], class_id)
+                        for g in work_groups}
+                    if self.__dict__.get("_sick_ids") is None:
+                        self._sick_ids = self._load_sick_reason_ids()
+                        self.log.emit(
+                            f"[Online] «болезнь»: absence_reason_id="
+                            f"{sorted(self._sick_ids[0], key=str)}, "
+                            f"nonattendance_reason_id="
+                            f"{sorted(self._sick_ids[1], key=str)}")
+                    self._prefetch_attendances(
+                        pool, [subgroup_scope[g["id"]] for g in work_groups],
+                        class_level, start_str, end_str)
+                    marks = f_marks.result()
+                    ktp_map = f_plans.result()
+                    students_by_group = {}
+                    for group in work_groups:
+                        gid = group["id"]
+                        try:
+                            data, old = f_students[gid].result()
+                        except Exception as e:
+                            self.log.emit(
+                                f"[Online] ❌ {class_name}: ученики группы "
+                                f"{gid} — {e}")
+                            data, old = None, False
+                        if data is None:
+                            problems.append(
+                                f"{class_name}, "
+                                f"{final_results.subject_of(group)}: не "
+                                f"загружены ученики группы {gid}")
+                        elif old:
+                            old_students = True
+                        students_by_group[gid] = data or []
 
-                # === Пропуски по параллели (без group_ids) ===
-                attendances_all_parallel = self._fetch_attendances_by_parallel(
-                    class_level, start_str, end_str
-                )
-
-                # Фильтруем по ученикам класса и собираем уникальные пары
-                pairs = set()
-                for a in attendances_all_parallel:
-                    if not isinstance(a, dict):
-                        continue
-                    sid = a.get("student_profile_id")
-                    if sid is None or sid not in students_ids:
-                        continue
-                    d = a.get("date")
-                    if not d:
-                        continue
-                    dt = parse_date_str(d)
-                    if dt and self.period_start <= dt <= self.period_end:
-                        pairs.add((sid, d))
+                # Другие подгруппы и прежние группы переведённых учеников
+                previous = final_results.previous_groups(
+                    work_groups, students_by_group, y1)
+                old_marks, missed = self._fetch_previous(
+                    api, collector.auth, previous, ktp_map, y1)
+                marks = marks + old_marks
+                additions = final_results.subgroup_additions(
+                    work_groups, students_by_group, subgroup_scope, previous)
+                for subject, sid in sorted(missed, key=str):
+                    fio = next(
+                        (self._student_fio(s)
+                         for group_students in students_by_group.values()
+                         for s in group_students if s.get("id") == sid),
+                        f"ID {sid}")
+                    problems.append(
+                        f"{class_name}, {subject}, {fio}: не загружены "
+                        f"отметки из прежней группы, строка не выведена")
 
                 self.log.emit(
                     f"[Online] {class_name}: групп={len(valid_groups)}, "
-                    f"отметок={len(marks)}, "
-                    f"пар (ученик,дата)={len(pairs)}, "
-                    f"КТП-групп={len(ktp_map)}"
+                    f"отметок={len(marks)}, КТП-групп={len(ktp_map)}"
                 )
-
-                # === Детализация по каждой паре ===
-                missing_by_pair = {}
-                if pairs:
-                    pairs_list = list(pairs)
-                    for i, (sid, d) in enumerate(pairs_list):
-                        if not self._is_running:
-                            break
-                        rec = self._fetch_missing_by_student(sid, d)
-                        if rec:
-                            missing_by_pair[(sid, d)] = rec
-                        if (i + 1) % 20 == 0:
-                            self.log.emit(
-                                f"[Online] {class_name}: "
-                                f"детализация {i+1}/{len(pairs_list)}..."
-                            )
 
                 for group in valid_groups:
                     if not self._is_running:
@@ -606,8 +755,9 @@ class OnlineCheckJournalsThread(QThread):
                         rows += self._process_group(
                             collector, class_name, class_level,
                             class_id, group, marks,
-                            missing_by_pair,
-                            ktp_map, subgroup_scope
+                            ktp_map, subgroup_scope,
+                            students_by_group.get(group.get("id")),
+                            additions, missed
                         )
                     except Exception as e:
                         self.log.emit(
@@ -616,7 +766,20 @@ class OnlineCheckJournalsThread(QThread):
                         )
                         continue
 
+            if self.__dict__.get("_reason_stat"):
+                self.log.emit(
+                    "[Online] пропуски по (absence_reason_id, "
+                    "nonattendance_reason_id): "
+                    + ", ".join(f"{k}: {v}" for k, v in
+                                sorted(self._reason_stat.items(),
+                                       key=lambda kv: str(kv[0]))))
+            if old_students:
+                problems.append(
+                    "Часть учеников загружена со старого портала: оценки из "
+                    "прежних классов могли учесться не полностью")
             self.finished.emit(rows)
+            if problems:
+                self.incomplete.emit(problems)
 
         except Exception as e:
             import traceback
@@ -630,8 +793,8 @@ class OnlineCheckJournalsThread(QThread):
     # ------------------------------------------------------------
     def _process_group(self, collector, class_name, class_level,
                        class_id, group, marks_all,
-                       missing_by_pair,
-                       ktp_map, subgroup_scope):
+                       ktp_map, subgroup_scope, students=None,
+                       additions=None, missed=()):
         group_id = group.get("id")
         subject_name = (
             group.get("subject_name")
@@ -670,7 +833,8 @@ class OnlineCheckJournalsThread(QThread):
                         break
         min_marks = get_min_marks_required(lessons_per_week)
 
-        students = collector.get_students_for_group(group_id, class_id) or []
+        if students is None:
+            students = collector.get_students_for_group(group_id, class_id) or []
         if not students:
             return 0
 
@@ -680,6 +844,11 @@ class OnlineCheckJournalsThread(QThread):
         for gid in scope:
             ktp_control_names.update(ktp_map.get(gid, set()))
 
+        # ученик -> что учесть сверх этой группы
+        extra = {sid: info for (gid, sid), info in (additions or {}).items()
+                 if gid == group_id}
+        subject_key = final_results.subject_of(group)
+
         # ----- Отметки -----
         marks_group = []
         for m in marks_all:
@@ -687,7 +856,9 @@ class OnlineCheckJournalsThread(QThread):
                 continue
             mg = m.get("group_id")
             if mg not in scope:
-                continue
+                info = extra.get(m.get("student_profile_id"))
+                if not info or mg not in info["groups"]:
+                    continue
             dt = parse_date_str(m.get("date"))
             if not dt or not (self.period_start <= dt <= self.period_end):
                 continue
@@ -701,31 +872,64 @@ class OnlineCheckJournalsThread(QThread):
             marks_by_student[sid].append(m)
 
         # ----- Пропуски -----
-        # Считаем по missing_by_pair: для каждого ученика и каждого
-        # (sid, date) берём записи с subject_name, матчащим наш предмет.
+        # /core/api/attendances журнала: считаем уникальные пары
+        # (ученик, урок). Причина «болезнь» — «б», остальные — «н».
+        if self.__dict__.get("_sick_ids") is None:
+            self._sick_ids = self._load_sick_reason_ids()
+        student_ids = {s.get("id") for s in students
+                       if s.get("id") is not None}
+        period = (self.period_start.strftime("%d.%m.%Y"),
+                  self.period_end.strftime("%d.%m.%Y"))
+        atts = list(self._fetch_attendances(scope, class_level, *period))
+        # пропуски в других подгруппах класса, из которых ученик перешёл
+        for sid, info in extra.items():
+            for other in info["scopes"]:
+                atts.extend(
+                    r for r in self._fetch_attendances(other, class_level,
+                                                       *period)
+                    if r.get("student_profile_id") == sid)
         absences_by_student = defaultdict(lambda: {"н": 0, "б": 0})
-        for (sid, d), records in missing_by_pair.items():
-            for rec in records:
-                if not isinstance(rec, dict):
-                    continue
-                subj_in_rec = rec.get("subject_name", "")
-                if not _subjects_match(subj_in_rec, subject_name):
-                    continue
-                reason = rec.get("nonattendance_reason_name") or ""
-                reason_low = str(reason).lower()
-                if "болез" in reason_low:
-                    absences_by_student[sid]["б"] += 1
-                else:
-                    absences_by_student[sid]["н"] += 1
+        sick_abs, sick_na = self._sick_ids
+        reason_stat = self.__dict__.get("_reason_stat")
+        if reason_stat is None:
+            reason_stat = self._reason_stat = defaultdict(int)
+        # Одна пара (ученик, урок) может прийти несколькими записями
+        # (причину меняли) — берём последнюю, с наибольшим id.
+        latest = {}
+        for rec in atts:
+            sid = rec.get("student_profile_id")
+            if sid not in student_ids:
+                continue
+            dt = parse_date_str(rec.get("date"))
+            if not dt or not (self.period_start <= dt <= self.period_end):
+                continue
+            pair = (sid, rec.get("schedule_lesson_id") or rec.get("id"))
+            prev = latest.get(pair)
+            if prev is None or (rec.get("id") or 0) > (prev.get("id") or 0):
+                latest[pair] = rec
+        for (sid, _), rec in latest.items():
+            rid = rec.get("absence_reason_id")
+            nid = rec.get("nonattendance_reason_id")
+            reason_stat[(rid, nid)] += 1
+            # «б» — только если причина неявки именно «болезнь»
+            # (nonattendance_reason_id из справочника портала, по умолчанию 6).
+            # absence_reason_id («уважительная/неуважительная») не учитываем.
+            is_sick = nid is not None and nid in sick_na
+            absences_by_student[sid]["б" if is_sick else "н"] += 1
 
         rows_emitted = 0
         for student in students:
             if not self._is_running:
                 break
             sid = student.get("id")
-            if sid is None:
+            if sid is None or (subject_key, sid) in missed:
                 continue
             fio = self._student_fio(student)
+            info = extra.get(sid) or {}
+            control_names = ktp_control_names.union(
+                *(ktp_map.get(g, set()) for g in info.get("groups", ())))
+            old_titles = info.get("old", {})
+            from_old = defaultdict(int)   # прежняя группа -> число отметок
 
             marks_count = 0
             weight_sum = 0
@@ -742,12 +946,14 @@ class OnlineCheckJournalsThread(QThread):
                 except Exception:
                     w = 1
                 marks_count += 1
+                if m.get("group_id") in old_titles:
+                    from_old[m["group_id"]] += 1
                 weight_sum += w
                 score_sum += mv * w
 
                 course_lesson_name = m.get("course_lesson_name") or ""
                 is_kr = is_control_work_by_name(
-                    course_lesson_name, ktp_control_names
+                    course_lesson_name, control_names
                 )
                 if not is_kr:
                     is_kr = is_control_work_by_mark(m)
@@ -774,6 +980,8 @@ class OnlineCheckJournalsThread(QThread):
                 "lessons_per_week": lessons_per_week,
                 "_weight_sum": weight_sum,
                 "_score_sum": score_sum,
+                "transfer": [f"{old_titles[g]}: {count}"
+                             for g, count in sorted(from_old.items())],
             }
             self.row_ready.emit(row)
             rows_emitted += 1
@@ -828,12 +1036,12 @@ class CheckJournalsOnlineTab(QWidget):
     # ================================================================
     def initUI(self):
         outer = QVBoxLayout(self)
-        outer.setSpacing(10)
-        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(6)
+        outer.setContentsMargins(10, 8, 10, 8)
 
         title = QLabel("🔍  Проверка журналов Online")
         title.setStyleSheet(
-            "font-size: 16pt; font-weight: 700; color: #0f172a; padding: 2px 0 4px 0;"
+            "font-size: 13pt; font-weight: 700; color: #0f172a; padding: 2px 0 4px 0;"
         )
         outer.addWidget(title)
 
@@ -852,14 +1060,15 @@ class CheckJournalsOnlineTab(QWidget):
         period_layout = self.section_period.content_layout()
 
         rb_row = QHBoxLayout()
-        rb_row.setSpacing(14)
+        rb_row.setSpacing(8)
         self.rb_group = QButtonGroup(self)
         for i, (code, label) in enumerate([
             ("Т1", "Триместр 1"), ("Т2", "Триместр 2"), ("Т3", "Триместр 3"),
-            ("П1", "Полугодие 1"), ("П2", "Полугодие 2"), ("Год", "Год"),
-            ("custom", "Произвольный"),
+            ("П1", "Полугодие 1"), ("П2", "Полугодие 2"), ("Год", "Весь год"),
+            ("custom", "Свой период (даты ниже)"),
         ]):
-            rb = QRadioButton(f"{code}  ({label})")
+            rb = QRadioButton("Свой" if code == "custom" else code)
+            rb.setToolTip(label)
             rb.setProperty("period_code", code)
             self.rb_group.addButton(rb, i)
             rb_row.addWidget(rb)
@@ -899,16 +1108,16 @@ class CheckJournalsOnlineTab(QWidget):
 
         # === Секция 2: Параллели и классы ===
         self.section_classes = CollapsibleSection(
-            "🎓  Параллели и классы (5-11)", expanded=True,
+            "🎓  Параллели и классы (1-11)", expanded=True,
             accent_color="#7c3aed", accent_border="#c4b5fd",
             accent_bg="#f5f3ff", accent_hover="#ede9fe",
         )
         classes_layout = self.section_classes.content_layout()
 
         top_row = QHBoxLayout()
-        self.load_classes_btn = QPushButton("📋  Загрузить классы")
-        self.load_classes_btn.setMinimumHeight(36)
-        self.load_classes_btn.setMaximumWidth(240)
+        top_row.setSpacing(6)
+        self.load_classes_btn = QPushButton("📋 Загрузить классы")
+        self.load_classes_btn.setMinimumHeight(26)
         self.load_classes_btn.setEnabled(False)
         self.load_classes_btn.setStyleSheet("""
             QPushButton {
@@ -920,40 +1129,12 @@ class CheckJournalsOnlineTab(QWidget):
         """)
         self.load_classes_btn.clicked.connect(self.load_classes)
         top_row.addWidget(self.load_classes_btn)
-
-        self.select_all_btn = QPushButton("✓  Выбрать всё")
-        self.select_all_btn.setEnabled(False)
-        self.select_all_btn.clicked.connect(self.select_all_classes)
-        top_row.addWidget(self.select_all_btn)
-
-        self.deselect_all_btn = QPushButton("✗  Снять всё")
-        self.deselect_all_btn.setEnabled(False)
-        self.deselect_all_btn.clicked.connect(self.deselect_all_classes)
-        top_row.addWidget(self.deselect_all_btn)
-
         top_row.addStretch()
-        self.selected_count_label = QLabel("Выбрано классов: 0")
-        self.selected_count_label.setStyleSheet("""
-            color: #1d4ed8; background: #eff6ff;
-            border: 1px solid #bfdbfe; border-radius: 6px;
-            padding: 5px 10px; font-weight: 700;
-        """)
-        top_row.addWidget(self.selected_count_label)
-        top_row_wrap = QWidget()
-        top_row_wrap.setLayout(top_row)
-        classes_layout.addWidget(top_row_wrap)
+        classes_layout.addLayout(top_row)
 
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setMinimumHeight(160)
-        scroll.setMaximumHeight(260)
-        self.classes_widget = QWidget()
-        self.classes_layout = QVBoxLayout(self.classes_widget)
-        self.classes_layout.setSpacing(6)
-        self.classes_layout.setContentsMargins(8, 8, 8, 8)
-        self.classes_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-        scroll.setWidget(self.classes_widget)
-        classes_layout.addWidget(scroll)
+        self.class_picker = ClassPicker(min_h=220, max_h=420)
+        self.class_picker.changed.connect(self._update_check_button)
+        classes_layout.addWidget(self.class_picker)
         outer.addWidget(self.section_classes)
 
         # === Секция 3: Управление ===
@@ -965,16 +1146,16 @@ class CheckJournalsOnlineTab(QWidget):
         control_layout = self.section_control.content_layout()
 
         ctl_row = QHBoxLayout()
-        ctl_row.setSpacing(10)
+        ctl_row.setSpacing(6)
 
         self.check_btn = QPushButton("🔍  Проверить выбранные классы")
-        self.check_btn.setMinimumHeight(42)
+        self.check_btn.setMinimumHeight(32)
         self.check_btn.setEnabled(False)
         self.check_btn.setStyleSheet("""
             QPushButton {
                 background-color: #1d4ed8; color: #ffffff;
                 font-weight: 700; border: none; border-radius: 7px;
-                font-size: 11pt;
+                font-size: 9.5pt;
             }
             QPushButton:hover { background-color: #1e40af; }
             QPushButton:disabled { background-color: #cbd5e1; color: #64748b; }
@@ -983,7 +1164,7 @@ class CheckJournalsOnlineTab(QWidget):
         ctl_row.addWidget(self.check_btn)
 
         self.stop_btn = QPushButton("⏹  Остановить")
-        self.stop_btn.setMinimumHeight(42)
+        self.stop_btn.setMinimumHeight(32)
         self.stop_btn.setEnabled(False)
         self.stop_btn.setMaximumWidth(140)
         self.stop_btn.setStyleSheet("""
@@ -1000,7 +1181,7 @@ class CheckJournalsOnlineTab(QWidget):
         ctl_row.addStretch()
 
         self.export_btn = QPushButton("📊  Экспорт в Excel")
-        self.export_btn.setMinimumHeight(36)
+        self.export_btn.setMinimumHeight(28)
         self.export_btn.setEnabled(False)
         self.export_btn.setStyleSheet("""
             QPushButton {
@@ -1108,12 +1289,12 @@ class CheckJournalsOnlineTab(QWidget):
             QTableWidget.EditTrigger.NoEditTriggers
         )
         self.results_table.horizontalHeader().setStretchLastSection(True)
-        self.results_table.setColumnCount(11)
+        self.results_table.setColumnCount(12)
         self.results_table.setHorizontalHeaderLabels([
             "Класс", "Предмет", "Ученик", "Учитель",
             "Кол-во отметок", "Кол-во отметок для аттестации",
             "Средний балл", "Кол-во КР", "Отметок за КР",
-            "Пропуски (н)", "Пропуски (б)",
+            "Пропуски (н)", "Пропуски (б)", "Учтены из прежних групп",
         ])
         self.results_table.verticalHeader().setDefaultSectionSize(28)
         outer.addWidget(self.results_table, 1)
@@ -1121,7 +1302,7 @@ class CheckJournalsOnlineTab(QWidget):
         self.status_label = QLabel("Готов к работе")
         self.status_label.setStyleSheet("""
             color: #1e40af; background: #eff6ff;
-            border-radius: 6px; padding: 7px 10px;
+            border-radius: 6px; padding: 4px 8px;
             font-weight: 600;
         """)
         outer.addWidget(self.status_label)
@@ -1204,93 +1385,18 @@ class CheckJournalsOnlineTab(QWidget):
             QMessageBox.warning(self, "Ошибка", "Список классов пуст.")
             return
         self.all_classes = classes
-        self._rebuild_classes_ui()
-        self.select_all_btn.setEnabled(True)
-        self.deselect_all_btn.setEnabled(True)
+        self.class_picker.set_classes(classes)
         self._update_check_button()
-        self.append_to_status(f"✅ Загружено классов: {len(classes)}")
-
-    def _rebuild_classes_ui(self):
-        self.class_checkboxes = []
-        self.parallel_checkboxes = {}
-        while self.classes_layout.count() > 0:
-            item = self.classes_layout.takeAt(0)
-            if item and item.widget():
-                item.widget().deleteLater()
-
-        by_level = defaultdict(list)
-        for c in self.all_classes:
-            by_level[c.get("level", 0)].append(c)
-
-        for level in sorted(by_level.keys()):
-            header = QWidget()
-            hl = QHBoxLayout(header)
-            hl.setContentsMargins(0, 4, 0, 4)
-            hl.setSpacing(10)
-
-            par_cb = QCheckBox(f"📌 {level} классы")
-            par_cb.setStyleSheet(
-                "font-weight: 700; color: #1d4ed8; font-size: 11pt;"
-            )
-            par_cb.setProperty("level", level)
-            par_cb.stateChanged.connect(
-                lambda state, lvl=level: self._on_parallel_toggled(lvl, state)
-            )
-            self.parallel_checkboxes[level] = par_cb
-            hl.addWidget(par_cb)
-
-            for c in sorted(by_level[level], key=lambda x: x.get("name", "")):
-                cb = QCheckBox(c.get("name", "?"))
-                cb.setProperty("class_data", c)
-                cb.setProperty("level", level)
-                cb.stateChanged.connect(self._update_check_button)
-                self.class_checkboxes.append(cb)
-                hl.addWidget(cb)
-
-            hl.addStretch()
-            self.classes_layout.addWidget(header)
-
-    def _on_parallel_toggled(self, level, state):
-        checked = (state == Qt.CheckState.Checked.value)
-        for cb in self.class_checkboxes:
-            if cb.property("level") == level:
-                cb.blockSignals(True)
-                cb.setChecked(checked)
-                cb.blockSignals(False)
-        self._update_check_button()
-
-    def select_all_classes(self):
-        for cb in self.class_checkboxes:
-            cb.blockSignals(True)
-            cb.setChecked(True)
-            cb.blockSignals(False)
-        for cb in self.parallel_checkboxes.values():
-            cb.blockSignals(True)
-            cb.setChecked(True)
-            cb.blockSignals(False)
-        self._update_check_button()
-
-    def deselect_all_classes(self):
-        for cb in self.class_checkboxes:
-            cb.blockSignals(True)
-            cb.setChecked(False)
-            cb.blockSignals(False)
-        for cb in self.parallel_checkboxes.values():
-            cb.blockSignals(True)
-            cb.setChecked(False)
-            cb.blockSignals(False)
-        self._update_check_button()
+        self.append_to_status(
+            f"✅ Загружено классов: {len(classes)} "
+            f"(из них НДО: {self.class_picker.ndo_count()})")
+        self.append_to_status("🏫 " + buildings_summary(classes))
 
     def _get_selected_classes(self):
-        return [
-            cb.property("class_data")
-            for cb in self.class_checkboxes
-            if cb.isChecked()
-        ]
+        return self.class_picker.checked_classes()
 
-    def _update_check_button(self):
+    def _update_check_button(self, *_):
         selected = self._get_selected_classes()
-        self.selected_count_label.setText(f"Выбрано классов: {len(selected)}")
         self.check_btn.setEnabled(
             bool(selected) and not self._is_loading and self.auth is not None
         )
@@ -1373,7 +1479,14 @@ class CheckJournalsOnlineTab(QWidget):
             lambda e: QMessageBox.critical(self, "Ошибка", e)
         )
         self.check_thread.log.connect(self.append_to_status)
+        self.check_thread.incomplete.connect(self._show_incomplete)
         self.check_thread.start()
+
+    def _show_incomplete(self, problems):
+        shown = "\n".join(problems[:15])
+        if len(problems) > 15:
+            shown += f"\n… и ещё {len(problems) - 15}"
+        QMessageBox.warning(self, "Проверка с замечаниями", shown)
 
     def _on_progress(self, current, total, name):
         if total > 0:
@@ -1409,6 +1522,7 @@ class CheckJournalsOnlineTab(QWidget):
                     "lessons_per_week": 0,
                     "_weight_sum": 0,
                     "_score_sum": 0,
+                    "transfer": [],
                 }
                 order.append(key)
 
@@ -1425,6 +1539,8 @@ class CheckJournalsOnlineTab(QWidget):
             agg["abs_b"] += r.get("abs_b", 0)
             agg["_weight_sum"] += r.get("_weight_sum", 0)
             agg["_score_sum"] += r.get("_score_sum", 0)
+            agg["transfer"] += [x for x in r.get("transfer", [])
+                                if x not in agg["transfer"]]
             if r.get("min_marks_required", 0) > agg["min_marks_required"]:
                 agg["min_marks_required"] = r["min_marks_required"]
             if r.get("lessons_per_week", 0) > agg["lessons_per_week"]:
@@ -1435,7 +1551,7 @@ class CheckJournalsOnlineTab(QWidget):
             agg = merged[key]
             w_sum = agg["_weight_sum"]
             s_sum = agg["_score_sum"]
-            avg = round(s_sum / w_sum, 2) if w_sum else 0.0
+            avg = round2(s_sum / w_sum) if w_sum else 0.0
             final_rows.append({
                 "class": agg["class"],
                 "subject": agg["subject"],
@@ -1449,6 +1565,7 @@ class CheckJournalsOnlineTab(QWidget):
                 "abs_n": agg["abs_n"],
                 "abs_b": agg["abs_b"],
                 "lessons_per_week": agg["lessons_per_week"],
+                "transfer": agg["transfer"],
             })
 
         self.all_results = final_rows
@@ -1563,11 +1680,14 @@ class CheckJournalsOnlineTab(QWidget):
                 str(r.get("kr_marks_count", 0)),
                 str(r.get("abs_n", 0)),
                 str(r.get("abs_b", 0)),
+                "; ".join(r.get("transfer", [])),
             ]
             for j, v in enumerate(values):
                 item = QTableWidgetItem(v)
-                if j >= 4:
+                if 4 <= j <= 10:
                     item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                elif j == 11 and v:
+                    item.setToolTip(v)
                 self.results_table.setItem(i, j, item)
 
             if min_marks > 0:
@@ -1580,7 +1700,7 @@ class CheckJournalsOnlineTab(QWidget):
                     cell.setBackground(green_bg)
 
             avg_cell = self.results_table.item(i, 6)
-            if avg and avg < 2.6:
+            if avg and avg < current_rules().period[0]:
                 avg_cell.setBackground(red_bg)
             elif avg and avg < 3.5:
                 avg_cell.setBackground(yellow_bg)
@@ -1600,6 +1720,7 @@ class CheckJournalsOnlineTab(QWidget):
         self.results_table.setColumnWidth(8, 110)
         self.results_table.setColumnWidth(9, 110)
         self.results_table.setColumnWidth(10, 110)
+        self.results_table.setColumnWidth(11, 340)
 
     # ================================================================
     # Экспорт
@@ -1626,7 +1747,7 @@ class CheckJournalsOnlineTab(QWidget):
                 "Кол-во отметок", "Кол-во отметок для аттестации",
                 "Средний балл", "Кол-во КР", "Отметок за КР",
                 "Пропуски (н)", "Пропуски (б)",
-                "Уроков в неделю",
+                "Уроков в неделю", "Учтены из прежних групп",
             ]
             ws.append(headers)
 
@@ -1664,6 +1785,7 @@ class CheckJournalsOnlineTab(QWidget):
                     r.get("abs_n", 0),
                     r.get("abs_b", 0),
                     r.get("lessons_per_week", 0),
+                    "; ".join(r.get("transfer", [])),
                 ])
                 row_idx = ws.max_row
                 min_req = r.get("min_marks_required", 0)
@@ -1675,16 +1797,17 @@ class CheckJournalsOnlineTab(QWidget):
                 avg = r.get("avg_mark", 0)
                 if avg and avg < 3.5:
                     ws.cell(row=row_idx, column=7).fill = yellow_fill
-                if avg and avg < 2.6:
+                if avg and avg < current_rules().period[0]:
                     ws.cell(row=row_idx, column=7).fill = red_fill
 
             widths = {
                 "A": 8, "B": 28, "C": 32, "D": 34,
                 "E": 14, "F": 18, "G": 13, "H": 10,
-                "I": 14, "J": 13, "K": 13, "L": 14,
+                "I": 14, "J": 13, "K": 13, "L": 14, "M": 60,
             }
             for letter, w in widths.items():
                 ws.column_dimensions[letter].width = w
+            building_map.excel_add_column(ws)
             ws.auto_filter.ref = ws.dimensions
             ws.freeze_panes = "A2"
 

@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """
 Вкладка «📊 Пропуски по классам».
-Матрица: ученики × предметы. В ячейке — общее количество пропусков.
+Матрица: ученики × предметы. В ячейке пропуски разделены на «н»
+(без уважительной причины) и «б» (по болезни — причина содержит «болез»).
 Клик по ячейке → диалог с детализацией пропусков.
-Экспорт в Excel — листы «Матрица» и «Детализация».
+Экспорт в Excel — листы «Матрица», «Матрица н», «Матрица болезнь»
+и «Детализация».
 
 Источники данных:
   • /reports/api/missing/by_class_unit/json — список учеников и даты
@@ -18,34 +20,45 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton,
     QComboBox, QDateEdit, QGroupBox, QTableWidget, QTableWidgetItem,
     QFileDialog, QMessageBox, QDialog, QDialogButtonBox, QProgressBar,
-    QApplication, QHeaderView,
+    QApplication, QHeaderView, QCheckBox,
 )
 from PySide6.QtCore import Qt, QDate, Signal, QThread
 from PySide6.QtGui import QColor, QFont
 from ui.console import ConsoleWidget
+import building_map
+from building_bar import BuildingBar
+
+# Пропуск считается «по болезни» (б), если в названии причины есть одно из
+# этих слов (без учёта регистра). Все остальные причины — «н».
+SICK_REASON_KEYWORDS = ("болез",)
+
+
+def is_sick_reason(reason) -> bool:
+    r = str(reason or "").lower()
+    return any(k in r for k in SICK_REASON_KEYWORDS)
 
 
 # ============================================================
 # Единый стиль
 # ============================================================
 TAB_STYLE = """
-    QWidget { font-size: 10pt; color: #1e293b; }
+    QWidget { font-size: 9pt; color: #1e293b; }
     QGroupBox {
-        font-size: 11pt; font-weight: 700;
+        font-size: 9.5pt; font-weight: 700;
         color: #0369a1; border: 1px solid #7dd3fc;
-        border-radius: 10px; margin-top: 12px;
-        padding: 18px 14px 14px 14px; background: #ffffff;
+        border-radius: 8px; margin-top: 9px;
+        padding: 12px 10px 8px 10px; background: #ffffff;
     }
     QGroupBox::title {
         subcontrol-origin: margin; left: 12px; padding: 0 6px;
     }
     QLineEdit {
-        min-height: 30px; padding: 2px 8px;
+        min-height: 24px; padding: 2px 8px;
         border: 1px solid #cbd5e1; border-radius: 5px;
         background: #ffffff;
     }
     QPushButton {
-        min-height: 30px; padding: 4px 12px;
+        min-height: 24px; padding: 4px 12px;
         border: 1px solid #cbd5e1; border-radius: 5px;
         background: #f8fafc; color: #1e293b; font-weight: 500;
     }
@@ -55,12 +68,12 @@ TAB_STYLE = """
         background: #f1f5f9; color: #94a3b8; border-color: #e2e8f0;
     }
     QComboBox {
-        min-height: 30px; padding: 2px 8px;
+        min-height: 24px; padding: 2px 8px;
         border: 1px solid #cbd5e1; border-radius: 5px;
         background: #ffffff;
     }
     QDateEdit {
-        min-height: 30px; padding: 2px 8px;
+        min-height: 24px; padding: 2px 8px;
         border: 1px solid #cbd5e1; border-radius: 5px;
         background: #ffffff;
     }
@@ -214,6 +227,20 @@ class MissingClassLoadThread(QThread):
                 f"{self.end_date.strftime('%d.%m.%Y')})..."
             )
             dates_by_student = self._fetch_by_class_unit()
+            # Отчёт портала может содержать выбывших — оставляем только
+            # тех, кто есть в списке обучающихся класса.
+            active_ids = {s["id"] for s in self.students}
+            skipped = [sid for sid in dates_by_student
+                       if sid not in active_ids]
+            if skipped:
+                dates_by_student = {
+                    sid: dates for sid, dates in dates_by_student.items()
+                    if sid in active_ids}
+                self.log.emit(
+                    f"🚪 {class_name}: пропущено выбывших (нет в списке "
+                    f"класса): {len(skipped)}, ID: "
+                    f"{', '.join(str(i) for i in skipped)}"
+                )
             total_pairs = sum(len(v) for v in dates_by_student.values())
             self.log.emit(
                 f"📅 {class_name}: учеников с пропусками "
@@ -238,7 +265,7 @@ class MissingClassLoadThread(QThread):
                 if not self._is_running:
                     self.log.emit("⏹ Остановка загрузки...")
                     break
-                sname = name_by_id.get(sid, f"ID {sid}")
+                sname = name_by_id[sid]
                 for date_str in dates_list:
                     if not self._is_running:
                         break
@@ -246,6 +273,9 @@ class MissingClassLoadThread(QThread):
                     self.progress.emit(processed, total_pairs, sname)
                     details = self._fetch_by_student(sid, date_str)
                     for d in details:
+                        reason_name = d.get(
+                            "nonattendance_reason_name", "Не указано"
+                        )
                         records.append({
                             "student_id": sid,
                             "student_name": sname,
@@ -253,9 +283,9 @@ class MissingClassLoadThread(QThread):
                             "subject": d.get("subject_name", ""),
                             "teacher": d.get("teacher_fio", ""),
                             "topic": d.get("lesson_topic", ""),
-                            "reason": d.get(
-                                "nonattendance_reason_name", "Не указано"
-                            ),
+                            "reason": reason_name,
+                            "kind": "б" if is_sick_reason(reason_name)
+                                    else "н",
                         })
 
             self.finished.emit({
@@ -296,9 +326,9 @@ class MissingDetailDialog(QDialog):
         layout.addWidget(title)
 
         table = QTableWidget()
-        table.setColumnCount(4)
+        table.setColumnCount(5)
         table.setHorizontalHeaderLabels(
-            ["Дата", "Тема урока", "Учитель", "Причина"]
+            ["Дата", "Тема урока", "Учитель", "Причина", "Тип"]
         )
         table.setRowCount(len(records))
         table.setAlternatingRowColors(True)
@@ -308,6 +338,13 @@ class MissingDetailDialog(QDialog):
             table.setItem(i, 1, QTableWidgetItem(r.get("topic", "")))
             table.setItem(i, 2, QTableWidgetItem(r.get("teacher", "")))
             table.setItem(i, 3, QTableWidgetItem(r.get("reason", "")))
+            kind = r.get("kind") or (
+                "б" if is_sick_reason(r.get("reason")) else "н")
+            kind_item = QTableWidgetItem(kind)
+            kind_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            if kind == "б":
+                kind_item.setBackground(QColor(186, 230, 253))
+            table.setItem(i, 4, kind_item)
         table.resizeColumnsToContents()
         table.setColumnWidth(1, 350)
         layout.addWidget(table, 1)
@@ -349,19 +386,20 @@ class MissingClassTab(QWidget):
     # ================================================================
     def initUI(self):
         main_layout = QVBoxLayout(self)
-        main_layout.setSpacing(12)
-        main_layout.setContentsMargins(16, 14, 16, 14)
+        main_layout.setSpacing(7)
+        main_layout.setContentsMargins(10, 8, 10, 8)
 
         title = QLabel("📊  Пропуски по классам")
         title.setStyleSheet(
-            "font-size: 16pt; font-weight: 700; color: #0f172a; "
+            "font-size: 13pt; font-weight: 700; color: #0f172a; "
             "padding: 2px 0 6px 0;"
         )
         main_layout.addWidget(title)
 
         subtitle = QLabel(
-            "Матрица «ученики × предметы». В ячейке — общее количество "
-            "пропущенных уроков. Двойной клик по ячейке — детализация."
+            "Матрица «ученики × предметы». В ячейке пропуски разделены: "
+            "число — «н» (без уважительной причины), число с «б» — по "
+            "болезни. Двойной клик по ячейке — детализация."
         )
         subtitle.setWordWrap(True)
         subtitle.setStyleSheet("color: #64748b; margin-bottom: 4px;")
@@ -378,7 +416,7 @@ class MissingClassTab(QWidget):
         self.start_date_edit = QDateEdit()
         self.start_date_edit.setCalendarPopup(True)
         self.start_date_edit.setDisplayFormat("dd.MM.yyyy")
-        self.start_date_edit.setMinimumHeight(32)
+        self.start_date_edit.setMinimumHeight(26)
         self.start_date_edit.setMinimumWidth(130)
 
         today = datetime.now()
@@ -393,7 +431,7 @@ class MissingClassTab(QWidget):
         self.end_date_edit = QDateEdit()
         self.end_date_edit.setCalendarPopup(True)
         self.end_date_edit.setDisplayFormat("dd.MM.yyyy")
-        self.end_date_edit.setMinimumHeight(32)
+        self.end_date_edit.setMinimumHeight(26)
         self.end_date_edit.setMinimumWidth(130)
         self.end_date_edit.setDate(QDate.currentDate())
         selector_layout.addWidget(self.end_date_edit, 0, 3)
@@ -414,12 +452,12 @@ class MissingClassTab(QWidget):
             btn = QPushButton(code)
             btn.setToolTip(tooltip)
             btn.setMaximumWidth(60)
-            btn.setMinimumHeight(30)
+            btn.setMinimumHeight(26)
             btn.setStyleSheet(f"""
                 QPushButton {{
                     background: {bg}; color: {color};
                     border: 1px solid {color}40;
-                    font-weight: 700; font-size: 10pt;
+                    font-weight: 700; font-size: 9pt;
                 }}
                 QPushButton:hover {{ background: {color}; color: #ffffff; }}
             """)
@@ -444,24 +482,42 @@ class MissingClassTab(QWidget):
         self.class_combo.currentIndexChanged.connect(self.on_class_changed)
         selector_layout.addWidget(self.class_combo, 1, 3)
 
+        self.ndo_cb = QCheckBox("Включать учащихся НДО")
+        self.ndo_cb.setToolTip("Показывать классы надомного обучения (НДО) "
+                               "в списке классов и в загрузке параллели.")
+        self.ndo_cb.toggled.connect(self._on_ndo_toggled)
+        selector_layout.addWidget(self.ndo_cb, 1, 4, 1, 3)
+
+        selector_layout.addWidget(QLabel("Показывать:"), 2, 0)
+        self.view_combo = QComboBox()
+        self.view_combo.addItems([
+            "н и б раздельно",
+            "Все пропуски (н + б)",
+            "Только н (без уваж. причины)",
+            "Только б (по болезни)",
+        ])
+        self.view_combo.setMinimumWidth(200)
+        self.view_combo.currentIndexChanged.connect(self._on_view_changed)
+        selector_layout.addWidget(self.view_combo, 2, 1, 1, 3)
+
         # Строка 3: кнопки загрузки и экспорта
         self.load_btn = QPushButton("📥  Загрузить пропуски")
         self.load_btn.setEnabled(False)
-        self.load_btn.setMinimumHeight(40)
+        self.load_btn.setMinimumHeight(30)
         self.load_btn.setStyleSheet(
-            PRIMARY_BTN + "QPushButton { font-size: 11pt; }"
+            PRIMARY_BTN + "QPushButton { font-size: 9.5pt; }"
         )
         self.load_btn.clicked.connect(self.load_missing_data)
-        selector_layout.addWidget(self.load_btn, 2, 0, 1, 2)
+        selector_layout.addWidget(self.load_btn, 3, 0, 1, 2)
 
         self.load_all_btn = QPushButton("📥  Загрузить всю параллель")
         self.load_all_btn.setEnabled(False)
-        self.load_all_btn.setMinimumHeight(40)
+        self.load_all_btn.setMinimumHeight(30)
         self.load_all_btn.setStyleSheet("""
             QPushButton {
                 background: #e0f2fe; color: #0369a1;
                 border: 1px solid #7dd3fc; font-weight: 700;
-                border-radius: 7px; font-size: 11pt;
+                border-radius: 7px; font-size: 9.5pt;
             }
             QPushButton:hover { background: #bae6fd; }
             QPushButton:disabled {
@@ -470,16 +526,24 @@ class MissingClassTab(QWidget):
             }
         """)
         self.load_all_btn.clicked.connect(self.load_parallel)
-        selector_layout.addWidget(self.load_all_btn, 2, 2, 1, 2)
+        selector_layout.addWidget(self.load_all_btn, 3, 2, 1, 2)
 
         self.export_btn = QPushButton("📊  Экспорт в Excel")
         self.export_btn.setEnabled(False)
-        self.export_btn.setMinimumHeight(40)
+        self.export_btn.setMinimumHeight(30)
         self.export_btn.setStyleSheet(
-            SUCCESS_BTN + "QPushButton { font-size: 11pt; }"
+            SUCCESS_BTN + "QPushButton { font-size: 9.5pt; }"
         )
         self.export_btn.clicked.connect(self.export_to_excel)
-        selector_layout.addWidget(self.export_btn, 2, 4, 1, 3)
+        selector_layout.addWidget(self.export_btn, 3, 4, 1, 3)
+
+        self.building_bar = BuildingBar(
+            auth_getter=lambda: self.auth)
+        self.building_bar.changed.connect(
+            lambda: self._on_ndo_toggled(True))
+        self.building_bar.refreshed.connect(
+            lambda: self._on_ndo_toggled(True))
+        selector_layout.addWidget(self.building_bar, 4, 0, 1, 7)
 
         main_layout.addWidget(selector_group)
 
@@ -554,15 +618,42 @@ class MissingClassTab(QWidget):
         if not self.classes_list:
             self.log_signal.emit("⚠️ Не удалось загрузить список классов")
             return
+        self.building_bar.set_names([c["name"] for c in self.classes_list])
         levels = sorted(
-            set(c["level"] for c in self.classes_list if 1 <= c["level"] <= 11)
+            set(c["level"] for c in self._visible_classes()
+                if 1 <= c["level"] <= 11)
         )
         self.level_combo.clear()
         self.level_combo.addItem("Выберите параллель", None)
         for level in levels:
             self.level_combo.addItem(f"{level} класс", level)
         self.set_controls_enabled(True)
-        self.log_signal.emit(f"✅ Загружено классов: {len(self.classes_list)}")
+        self.log_signal.emit(
+            f"✅ Загружено классов: {len(self.classes_list)} "
+            f"(НДО: {sum(1 for c in self.classes_list if c.get('is_ndo'))})")
+
+    def _visible_classes(self):
+        inc = self.ndo_cb.isChecked()
+        bar = getattr(self, "building_bar", None)
+        return [c for c in self.classes_list
+                if (inc or not c.get("is_ndo"))
+                and (bar is None or bar.matches(c["name"]))]
+
+    def _on_ndo_toggled(self, _on):
+        if not self.classes_list:
+            return
+        cur_level = self.level_combo.currentData()
+        levels = sorted(set(c["level"] for c in self._visible_classes()
+                            if 1 <= c["level"] <= 11))
+        self.level_combo.blockSignals(True)
+        self.level_combo.clear()
+        self.level_combo.addItem("Выберите параллель", None)
+        for level in levels:
+            self.level_combo.addItem(f"{level} класс", level)
+        idx = self.level_combo.findData(cur_level)
+        self.level_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self.level_combo.blockSignals(False)
+        self.on_level_changed(self.level_combo.currentIndex())
 
     def on_level_changed(self, index):
         self.class_combo.clear()
@@ -575,9 +666,10 @@ class MissingClassTab(QWidget):
             self.load_all_btn.setEnabled(False)
             return
 
-        for c in self.classes_list:
+        for c in self._visible_classes():
             if c["level"] == self.selected_level:
-                self.class_combo.addItem(c["name"], c)
+                self.class_combo.addItem(
+                    c["name"] + (" (НДО)" if c.get("is_ndo") else ""), c)
 
         self.load_all_btn.setEnabled(True)
 
@@ -641,7 +733,7 @@ class MissingClassTab(QWidget):
         if not self.selected_level or not self.auth:
             QMessageBox.warning(self, "Ошибка", "Выберите параллель!")
             return
-        classes = [c for c in self.classes_list
+        classes = [c for c in self._visible_classes()
                    if c["level"] == self.selected_level]
         if not classes:
             QMessageBox.warning(self, "Ошибка", "Нет классов в параллели.")
@@ -694,18 +786,7 @@ class MissingClassTab(QWidget):
         try:
             from collector import MarksDataCollector
             collector = MarksDataCollector(self.auth)
-            groups = collector.get_groups_for_class(class_info["id"]) or []
-            if not groups:
-                self.log_signal.emit(
-                    f"⚠️ Нет групп в классе {class_name}"
-                )
-                self._current_class_idx += 1
-                self._load_next_class()
-                return
-
-            students_raw = collector.get_students_for_group(
-                groups[0]["id"], class_info["id"]
-            ) or []
+            students_raw = collector.get_students_for_class(class_info["id"])
             students = []
             for s in students_raw:
                 sid = s.get("id")
@@ -715,6 +796,7 @@ class MissingClassTab(QWidget):
                     "id": sid,
                     "name": self._get_student_full_name(s),
                 })
+            students.sort(key=lambda s: s["name"])
         except Exception as e:
             self.log_signal.emit(f"❌ Ошибка получения учеников: {e}")
             self._current_class_idx += 1
@@ -770,6 +852,16 @@ class MissingClassTab(QWidget):
         self.export_btn.setEnabled(True)
 
         if self._loaded_results:
+            stat = defaultdict(int)
+            for data in self._loaded_results.values():
+                for rec in data["records"]:
+                    stat[(rec.get("reason") or "Не указано",
+                          "б" if is_sick_reason(rec.get("reason")) else "н")] += 1
+            if stat:
+                self.log_signal.emit(
+                    "📋 Причины пропусков: " + "; ".join(
+                        f"{r} → {k}: {v}" for (r, k), v in
+                        sorted(stat.items(), key=lambda kv: -kv[1])))
             self._build_matrix(self._loaded_results)
 
     # ================================================================
@@ -797,8 +889,11 @@ class MissingClassTab(QWidget):
                 rows.append((class_name, sname))
                 for subj in self.subjects_order:
                     recs = by_student_subject.get(sname, {}).get(subj, [])
+                    nb = sum(1 for r in recs if is_sick_reason(r.get("reason")))
                     cells[(class_name, sname, subj)] = {
                         "count": len(recs),
+                        "n": len(recs) - nb,
+                        "b": nb,
                         "records": recs,
                     }
 
@@ -806,74 +901,127 @@ class MissingClassTab(QWidget):
         self._matrix_cells = cells
         self._display_matrix()
 
+    def _on_view_changed(self, _idx=0):
+        if self._matrix_rows:
+            self._display_matrix()
+
+    @staticmethod
+    def _cell_view(n, b, mode):
+        """-> (текст, число для цвета, «болезнь» ли)."""
+        if mode == 0:
+            if n and b:
+                return f"{n} + {b}б", n, False
+            if n:
+                return str(n), n, False
+            if b:
+                return f"{b}б", b, True
+            return "", 0, False
+        if mode == 1:
+            t = n + b
+            return (str(t) if t else ""), t, False
+        if mode == 2:
+            return (str(n) if n else ""), n, False
+        return (str(b) if b else ""), b, True
+
+    @staticmethod
+    def _total_columns(mode):
+        if mode == 0:
+            return [("Всего н", lambda n, b: n),
+                    ("Всего б", lambda n, b: b),
+                    ("Всего", lambda n, b: n + b)]
+        if mode == 1:
+            return [("Всего", lambda n, b: n + b)]
+        if mode == 2:
+            return [("Всего н", lambda n, b: n)]
+        return [("Всего б", lambda n, b: b)]
+
+    def _paint_cell(self, item, cnt, sick):
+        if sick:
+            self._colorize_sick(item, cnt)
+        else:
+            self._colorize_cell(item, cnt)
+
     def _display_matrix(self):
         subjects = self.subjects_order
         rows = self._matrix_rows
+        mode = self.view_combo.currentIndex()
+        tcols = self._total_columns(mode)
+        bold = QFont("", -1, QFont.Weight.Bold)
 
         headers = ["Класс", "Ученик"] + \
-                  [self._short_subject(s) for s in subjects] + ["Всего"]
+                  [self._short_subject(s) for s in subjects] + \
+                  [h for h, _ in tcols]
         self.matrix_table.setColumnCount(len(headers))
         self.matrix_table.setHorizontalHeaderLabels(headers)
         self.matrix_table.setRowCount(len(rows) + 1)
 
-        # Строки учеников
+        col_n = defaultdict(int)     # итоги по предметам
+        col_b = defaultdict(int)
+        grand_n = grand_b = 0
+
         for i, (cls, sname) in enumerate(rows):
             self.matrix_table.setItem(i, 0, QTableWidgetItem(cls))
             self.matrix_table.setItem(i, 1, QTableWidgetItem(sname))
 
-            total = 0
+            tn = tb = 0
             for j, subj in enumerate(subjects):
-                cell = self._matrix_cells.get(
-                    (cls, sname, subj), {"count": 0, "records": []}
-                )
-                cnt = cell["count"]
-                total += cnt
-                item = QTableWidgetItem(str(cnt) if cnt else "")
+                cell = self._matrix_cells.get((cls, sname, subj), {})
+                n, b = cell.get("n", 0), cell.get("b", 0)
+                tn += n
+                tb += b
+                col_n[j] += n
+                col_b[j] += b
+                text, cnt, sick = self._cell_view(n, b, mode)
+                item = QTableWidgetItem(text)
                 item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-                self._colorize_cell(item, cnt)
+                self._paint_cell(item, cnt, sick)
                 self.matrix_table.setItem(i, 2 + j, item)
+            grand_n += tn
+            grand_b += tb
 
-            total_item = QTableWidgetItem(str(total) if total else "0")
-            total_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            total_item.setFont(QFont("", -1, QFont.Weight.Bold))
-            self.matrix_table.setItem(i, 2 + len(subjects), total_item)
+            for k, (_, fn) in enumerate(tcols):
+                it = QTableWidgetItem(str(fn(tn, tb)))
+                it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                it.setFont(bold)
+                self.matrix_table.setItem(i, 2 + len(subjects) + k, it)
 
         # Строка «Итого»
         total_row = len(rows)
         itog_item = QTableWidgetItem("Итого")
-        itog_item.setFont(QFont("", -1, QFont.Weight.Bold))
+        itog_item.setFont(bold)
         itog_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         self.matrix_table.setItem(total_row, 0, itog_item)
         self.matrix_table.setItem(total_row, 1, QTableWidgetItem(""))
 
-        grand_total = 0
-        for j, subj in enumerate(subjects):
-            sn = 0
-            for cls, sname in rows:
-                cell = self._matrix_cells.get(
-                    (cls, sname, subj), {"count": 0}
-                )
-                sn += cell["count"]
-            grand_total += sn
-            item = QTableWidgetItem(str(sn) if sn else "")
+        for j in range(len(subjects)):
+            text, cnt, sick = self._cell_view(col_n[j], col_b[j], mode)
+            item = QTableWidgetItem(text)
             item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            item.setFont(QFont("", -1, QFont.Weight.Bold))
-            self._colorize_cell(item, sn)
+            item.setFont(bold)
+            self._paint_cell(item, cnt, sick)
             self.matrix_table.setItem(total_row, 2 + j, item)
 
-        grand_item = QTableWidgetItem(str(grand_total))
-        grand_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-        grand_item.setFont(QFont("", -1, QFont.Weight.Bold))
-        grand_item.setBackground(QColor(219, 234, 254))
-        self.matrix_table.setItem(
-            total_row, 2 + len(subjects), grand_item
-        )
+        for k, (_, fn) in enumerate(tcols):
+            it = QTableWidgetItem(str(fn(grand_n, grand_b)))
+            it.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            it.setFont(bold)
+            it.setBackground(QColor(219, 234, 254))
+            self.matrix_table.setItem(total_row, 2 + len(subjects) + k, it)
 
         self.matrix_table.setColumnWidth(0, 70)
         self.matrix_table.setColumnWidth(1, 200)
         for j in range(len(subjects)):
             self.matrix_table.setColumnWidth(2 + j, 100)
-        self.matrix_table.setColumnWidth(2 + len(subjects), 90)
+        for k in range(len(tcols)):
+            self.matrix_table.setColumnWidth(2 + len(subjects) + k, 90)
+
+    def _colorize_sick(self, item, count):
+        if count == 0:
+            item.setBackground(QColor(255, 255, 255))
+        elif count <= 2:
+            item.setBackground(QColor(224, 242, 254))
+        else:
+            item.setBackground(QColor(186, 230, 253))
 
     def _colorize_cell(self, item, count):
         if count == 0:
@@ -997,18 +1145,11 @@ class MissingClassTab(QWidget):
 
         wb = Workbook()
 
-        # === Лист 1: Матрица ===
-        ws = wb.active
-        ws.title = "Матрица"
-
         subjects_set = set()
         for rec in data["records"]:
             if rec["subject"]:
                 subjects_set.add(rec["subject"])
         subjects = sorted(subjects_set)
-
-        headers = ["Класс", "Ученик"] + subjects + ["Всего"]
-        ws.append(headers)
 
         header_font = Font(bold=True, color="FFFFFF", size=11)
         header_fill = PatternFill(
@@ -1017,16 +1158,6 @@ class MissingClassTab(QWidget):
         header_align = Alignment(
             horizontal="center", vertical="center", wrap_text=True
         )
-        for c in range(1, len(headers) + 1):
-            cell = ws.cell(row=1, column=c)
-            cell.font = header_font
-            cell.fill = header_fill
-            cell.alignment = header_align
-
-        by_student_subject = defaultdict(lambda: defaultdict(list))
-        for rec in data["records"]:
-            by_student_subject[rec["student_name"]][rec["subject"]].append(rec)
-
         yellow = PatternFill(
             start_color="FEF9C3", end_color="FEF9C3", fill_type="solid"
         )
@@ -1036,67 +1167,109 @@ class MissingClassTab(QWidget):
         red = PatternFill(
             start_color="FECACA", end_color="FECACA", fill_type="solid"
         )
+        blue_l = PatternFill(
+            start_color="E0F2FE", end_color="E0F2FE", fill_type="solid"
+        )
+        blue_d = PatternFill(
+            start_color="BAE6FD", end_color="BAE6FD", fill_type="solid"
+        )
 
-        for st in data["students"]:
-            sname = st["name"]
-            total = 0
-            row = [class_name, sname]
-            for subj in subjects:
-                cnt = len(by_student_subject.get(sname, {}).get(subj, []))
-                total += cnt
-                row.append(cnt if cnt else "")
-            row.append(total)
-            ws.append(row)
-            row_idx = ws.max_row
-            for j, subj in enumerate(subjects):
-                col_idx = 3 + j
-                cell = ws.cell(row=row_idx, column=col_idx)
-                try:
-                    val = int(cell.value) if cell.value else 0
-                    if val == 0:
-                        pass
-                    elif val <= 2:
-                        cell.fill = yellow
-                    elif val <= 5:
-                        cell.fill = orange
-                    else:
-                        cell.fill = red
-                except Exception:
-                    pass
-            total_cell = ws.cell(row=row_idx, column=3 + len(subjects))
-            total_cell.font = Font(bold=True)
+        def write_matrix(ws, kind):
+            """kind: None — все пропуски, «н» или «б» — только этот тип."""
+            def is_b(rec):
+                return is_sick_reason(rec.get("reason"))
 
-        # Итого
-        itog_row = ["Итого", ""]
-        grand_total = 0
-        for subj in subjects:
-            sn = 0
+            recs_all = [r for r in data["records"]
+                        if kind is None
+                        or (kind == "б") == is_b(r)]
+            by_ss = defaultdict(lambda: defaultdict(list))
+            for rec in recs_all:
+                by_ss[rec["student_name"]][rec["subject"]].append(rec)
+
+            extra = ["в т.ч. н", "в т.ч. б"] if kind is None else []
+            headers = ["Класс", "Ученик"] + subjects + ["Всего"] + extra
+            ws.append(headers)
+            for c in range(1, len(headers) + 1):
+                cell = ws.cell(row=1, column=c)
+                cell.font = header_font
+                cell.fill = header_fill
+                cell.alignment = header_align
+
+            def paint(cell, val):
+                if not val:
+                    return
+                if kind == "б":
+                    cell.fill = blue_l if val <= 2 else blue_d
+                elif val <= 2:
+                    cell.fill = yellow
+                elif val <= 5:
+                    cell.fill = orange
+                else:
+                    cell.fill = red
+
             for st in data["students"]:
                 sname = st["name"]
-                sn += len(by_student_subject.get(sname, {}).get(subj, []))
-            grand_total += sn
-            itog_row.append(sn if sn else "")
-        itog_row.append(grand_total)
-        ws.append(itog_row)
-        itog_row_idx = ws.max_row
-        for c in range(1, len(headers) + 1):
-            cell = ws.cell(row=itog_row_idx, column=c)
-            cell.font = Font(bold=True)
-            cell.fill = PatternFill(
-                start_color="DBEAFE", end_color="DBEAFE",
-                fill_type="solid"
-            )
+                total = 0
+                row = [class_name, sname]
+                for subj in subjects:
+                    cnt = len(by_ss.get(sname, {}).get(subj, []))
+                    total += cnt
+                    row.append(cnt if cnt else "")
+                row.append(total)
+                if kind is None:
+                    sb = sum(1 for subj in subjects
+                             for r in by_ss.get(sname, {}).get(subj, [])
+                             if is_b(r))
+                    row += [total - sb, sb]
+                ws.append(row)
+                row_idx = ws.max_row
+                for j in range(len(subjects)):
+                    cell = ws.cell(row=row_idx, column=3 + j)
+                    paint(cell, int(cell.value) if cell.value else 0)
+                ws.cell(row=row_idx, column=3 + len(subjects)).font = \
+                    Font(bold=True)
 
-        ws.column_dimensions['A'].width = 10
-        ws.column_dimensions['B'].width = 30
-        for c in range(3, len(headers) + 1):
-            ws.column_dimensions[get_column_letter(c)].width = 14
+            itog_row = ["Итого", ""]
+            grand_total = 0
+            grand_b = 0
+            for subj in subjects:
+                sn = 0
+                for st in data["students"]:
+                    lst = by_ss.get(st["name"], {}).get(subj, [])
+                    sn += len(lst)
+                    grand_b += sum(1 for r in lst if is_b(r))
+                grand_total += sn
+                itog_row.append(sn if sn else "")
+            itog_row.append(grand_total)
+            if kind is None:
+                itog_row += [grand_total - grand_b, grand_b]
+            ws.append(itog_row)
+            itog_row_idx = ws.max_row
+            for c in range(1, len(headers) + 1):
+                cell = ws.cell(row=itog_row_idx, column=c)
+                cell.font = Font(bold=True)
+                cell.fill = PatternFill(
+                    start_color="DBEAFE", end_color="DBEAFE",
+                    fill_type="solid"
+                )
+
+            ws.column_dimensions['A'].width = 10
+            ws.column_dimensions['B'].width = 30
+            for c in range(3, len(headers) + 1):
+                ws.column_dimensions[get_column_letter(c)].width = 14
+            ws.freeze_panes = "C2"
+
+        ws = wb.active
+        ws.title = "Матрица"
+        write_matrix(ws, None)
+        write_matrix(wb.create_sheet("Матрица н"), "н")
+        write_matrix(wb.create_sheet("Матрица болезнь"), "б")
 
         # === Лист 2: Детализация ===
         ws2 = wb.create_sheet("Детализация")
         headers2 = [
             "Класс", "Ученик", "Предмет", "Дата",
-            "Учитель", "Тема урока", "Причина"
+            "Учитель", "Тема урока", "Причина", "Тип (н/б)"
         ]
         ws2.append(headers2)
         for c in range(1, len(headers2) + 1):
@@ -1113,15 +1286,19 @@ class MissingClassTab(QWidget):
                 rec.get("teacher", ""),
                 rec.get("topic", ""),
                 rec.get("reason", ""),
+                "б" if is_sick_reason(rec.get("reason")) else "н",
             ])
         widths = {
             "A": 10, "B": 30, "C": 35, "D": 12,
-            "E": 25, "F": 45, "G": 20,
+            "E": 25, "F": 45, "G": 20, "H": 10,
         }
         for letter, w in widths.items():
             ws2.column_dimensions[letter].width = w
         ws2.freeze_panes = "A2"
         ws2.auto_filter.ref = ws2.dimensions
+
+        for _ws in wb.worksheets:
+            building_map.excel_add_column(_ws)
 
         wb.save(file_path)
 

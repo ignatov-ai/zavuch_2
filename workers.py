@@ -168,6 +168,20 @@ class DownloadThread(QThread):
                                 continue
 
                         if class_groups_data:
+                            # отметки периодов с новыми для программы ID
+                            try:
+                                from final_results import (
+                                    fill_journal_periods, year_start)
+                                found = fill_journal_periods(
+                                    class_groups_data,
+                                    self.collector.class_level_cache.get(class_id, 0),
+                                    year_start(self.collector.auth.aid))
+                                for period_id, key in sorted(found.items()):
+                                    self.log_message.emit(
+                                        f"   ℹ️ Период {period_id} — {key}")
+                            except Exception as e:
+                                self.log_message.emit(
+                                    f"   ⚠️ Периоды аттестации не определены: {e}")
                             self.log_message.emit(f"   💾 Создание Excel-файла...")
                             try:
                                 from excel_creator import create_class_marks_excel_file

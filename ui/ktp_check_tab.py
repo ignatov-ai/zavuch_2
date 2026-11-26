@@ -9,6 +9,8 @@ from datetime import datetime
 from PySide6.QtWidgets import *
 from PySide6.QtCore import QThread, Signal, Qt
 from PySide6.QtGui import QColor
+import building_map
+from building_bar import BuildingBar
 from collector_ktp import KTPCollector
 
 
@@ -78,6 +80,10 @@ class KTPCheckThread(QThread):
                     group['lessons_with_names'] = lessons_with_names
                     group['total_lessons'] = total_lessons
                     group['is_checked'] = True
+                    if not group.get('teacher_name'):
+                        group['teacher_name'] = collector.teacher_from_schedule(
+                            group_id, self.academic_year_id
+                        )
                     self.row_checked.emit(group.copy())
                     checked += 1
                 except Exception as e:
@@ -102,17 +108,17 @@ class KTPCheckThread(QThread):
 # ============================================================
 TAB_STYLE = """
     QWidget {
-        font-size: 10pt;
+        font-size: 9pt;
         color: #1e293b;
     }
     QGroupBox {
-        font-size: 11pt;
+        font-size: 9.5pt;
         font-weight: 700;
         color: #4f46e5;
         border: 1px solid #a5b4fc;
-        border-radius: 10px;
-        margin-top: 12px;
-        padding: 18px 14px 14px 14px;
+        border-radius: 8px;
+        margin-top: 9px;
+        padding: 12px 10px 8px 10px;
         background: #ffffff;
     }
     QGroupBox::title {
@@ -121,7 +127,7 @@ TAB_STYLE = """
         padding: 0 6px;
     }
     QLineEdit {
-        min-height: 30px;
+        min-height: 24px;
         padding: 2px 8px;
         border: 1px solid #cbd5e1;
         border-radius: 5px;
@@ -133,7 +139,7 @@ TAB_STYLE = """
         color: #94a3b8;
     }
     QPushButton {
-        min-height: 30px;
+        min-height: 24px;
         padding: 4px 12px;
         border: 1px solid #cbd5e1;
         border-radius: 5px;
@@ -149,14 +155,14 @@ TAB_STYLE = """
         border-color: #e2e8f0;
     }
     QComboBox {
-        min-height: 30px;
+        min-height: 24px;
         padding: 2px 8px;
         border: 1px solid #cbd5e1;
         border-radius: 5px;
         background: #ffffff;
     }
     QSpinBox {
-        min-height: 30px;
+        min-height: 24px;
         padding: 2px 8px;
         border: 1px solid #cbd5e1;
         border-radius: 5px;
@@ -179,7 +185,7 @@ TAB_STYLE = """
         font-weight: 600;
     }
     QProgressBar {
-        min-height: 22px;
+        min-height: 18px;
         border: 1px solid #cbd5e1;
         border-radius: 6px;
         background: #f8fafc;
@@ -282,13 +288,13 @@ class KTPCheckTab(QWidget):
 
     def initUI(self):
         main_layout = QVBoxLayout(self)
-        main_layout.setSpacing(12)
-        main_layout.setContentsMargins(16, 14, 16, 14)
+        main_layout.setSpacing(7)
+        main_layout.setContentsMargins(10, 8, 10, 8)
 
         # === Заголовок ===
         title = QLabel("🔍  Проверка КТП (ВД)")
         title.setStyleSheet(
-            "font-size: 16pt; font-weight: 700; color: #0f172a; padding: 2px 0 6px 0;"
+            "font-size: 13pt; font-weight: 700; color: #0f172a; padding: 2px 0 6px 0;"
         )
         main_layout.addWidget(title)
 
@@ -302,7 +308,7 @@ class KTPCheckTab(QWidget):
         # === ПАНЕЛЬ УПРАВЛЕНИЯ ===
         control_group = QGroupBox("⚙️  Управление")
         control_layout = QHBoxLayout(control_group)
-        control_layout.setSpacing(10)
+        control_layout.setSpacing(6)
 
         control_layout.addWidget(QLabel("Учебный год:"))
         self.year_spin = QSpinBox()
@@ -316,7 +322,7 @@ class KTPCheckTab(QWidget):
 
         self.load_btn = QPushButton("📋  1. Загрузить группы")
         self.load_btn.setEnabled(False)
-        self.load_btn.setMinimumHeight(36)
+        self.load_btn.setMinimumHeight(28)
         self.load_btn.setStyleSheet("""
             QPushButton {
                 background: #eef2ff; color: #4f46e5;
@@ -329,21 +335,21 @@ class KTPCheckTab(QWidget):
 
         self.check_btn = QPushButton("🔍  2. Проверить выбранные")
         self.check_btn.setEnabled(False)
-        self.check_btn.setMinimumHeight(36)
+        self.check_btn.setMinimumHeight(28)
         self.check_btn.setStyleSheet(PRIMARY_BTN)
         self.check_btn.clicked.connect(self.check_ktp_selected)
         control_layout.addWidget(self.check_btn)
 
         self.check_unchecked_btn = QPushButton("🔍  Проверить не проверенные")
         self.check_unchecked_btn.setEnabled(False)
-        self.check_unchecked_btn.setMinimumHeight(36)
+        self.check_unchecked_btn.setMinimumHeight(28)
         self.check_unchecked_btn.setStyleSheet(WARNING_BTN)
         self.check_unchecked_btn.clicked.connect(self.check_ktp_unchecked)
         control_layout.addWidget(self.check_unchecked_btn)
 
         self.check_all_btn = QPushButton("🔍  Проверить все")
         self.check_all_btn.setEnabled(False)
-        self.check_all_btn.setMinimumHeight(36)
+        self.check_all_btn.setMinimumHeight(28)
         self.check_all_btn.setStyleSheet("""
             QPushButton {
                 background-color: #0369a1;
@@ -377,7 +383,7 @@ class KTPCheckTab(QWidget):
             border-radius: 6px;
             padding: 6px 10px;
             font-weight: 700;
-            font-size: 10pt;
+            font-size: 9pt;
         """)
         control_layout.addWidget(self.stats_label)
 
@@ -392,17 +398,17 @@ class KTPCheckTab(QWidget):
         filter_group = QGroupBox("🔎  Фильтры")
         filter_group.setStyleSheet("""
             QGroupBox {
-                font-size: 11pt; font-weight: 700;
+                font-size: 9.5pt; font-weight: 700;
                 color: #0369a1; border: 1px solid #7dd3fc;
-                border-radius: 10px; margin-top: 12px;
-                padding: 18px 14px 14px 14px; background: #ffffff;
+                border-radius: 8px; margin-top: 9px;
+                padding: 12px 10px 8px 10px; background: #ffffff;
             }
             QGroupBox::title {
                 subcontrol-origin: margin; left: 12px; padding: 0 6px;
             }
         """)
         filter_layout = QHBoxLayout(filter_group)
-        filter_layout.setSpacing(10)
+        filter_layout.setSpacing(6)
         filter_layout.setContentsMargins(10, 6, 10, 10)
 
         filter_layout.addWidget(QLabel("Параллель:"))
@@ -416,7 +422,7 @@ class KTPCheckTab(QWidget):
 
         filter_layout.addWidget(QLabel("Поиск:"))
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Название группы или активности...")
+        self.search_edit.setPlaceholderText("Группа, активность или учитель...")
         self.search_edit.setMinimumWidth(220)
         self.search_edit.textChanged.connect(self.apply_filter)
         filter_layout.addWidget(self.search_edit)
@@ -443,10 +449,10 @@ class KTPCheckTab(QWidget):
         select_group = QGroupBox("✓  Выбор групп")
         select_group.setStyleSheet("""
             QGroupBox {
-                font-size: 11pt; font-weight: 700;
+                font-size: 9.5pt; font-weight: 700;
                 color: #475569; border: 1px solid #cbd5e1;
-                border-radius: 10px; margin-top: 12px;
-                padding: 18px 14px 14px 14px; background: #f8fafc;
+                border-radius: 8px; margin-top: 9px;
+                padding: 12px 10px 8px 10px; background: #f8fafc;
             }
             QGroupBox::title {
                 subcontrol-origin: margin; left: 12px; padding: 0 6px;
@@ -492,6 +498,12 @@ class KTPCheckTab(QWidget):
 
         main_layout.addWidget(select_group)
 
+        self.building_bar = BuildingBar(
+            auth_getter=lambda: getattr(self.main_window, 'auth', None))
+        self.building_bar.changed.connect(self.apply_filter)
+        self.building_bar.refreshed.connect(self.apply_filter)
+        main_layout.addWidget(self.building_bar)
+
         # === ТАБЛИЦА ===
         self.groups_table = QTableWidget()
         self.groups_table.setAlternatingRowColors(True)
@@ -503,12 +515,15 @@ class KTPCheckTab(QWidget):
             QTableWidget.EditTrigger.NoEditTriggers
         )
         self.groups_table.horizontalHeader().setStretchLastSection(True)
-        self.groups_table.setColumnCount(8)
+        self.groups_table.setColumnCount(11)
         self.groups_table.setHorizontalHeaderLabels([
             '✓', 'Группа', 'Активность',
             'Параллель', 'Класс(ы)',
-            'Учеников', 'КТП', 'Статус'
+            'Учеников', 'КТП', '% КТП', 'Статус', 'Корпус', 'Учитель'
         ])
+        # «Учитель» — последняя по номеру колонка, но показываем её
+        # сразу после колонки «Активность»
+        self.groups_table.horizontalHeader().moveSection(10, 3)
         self.groups_table.verticalHeader().setDefaultSectionSize(70)
         self.groups_table.doubleClicked.connect(self.on_row_double_clicked)
         main_layout.addWidget(self.groups_table, 1)
@@ -578,6 +593,10 @@ class KTPCheckTab(QWidget):
             group['total_lessons'] = 0
             group['is_selected'] = False
         self.all_groups = groups
+        _names = set()
+        for g in groups:
+            _names.update(g.get('class_unit_names') or [])
+        self.building_bar.set_names(sorted(_names))
         self.apply_filter()
         self.update_stats()
         self.set_controls_enabled(True)
@@ -675,8 +694,45 @@ class KTPCheckTab(QWidget):
         self._update_row_in_table(group)
         self.update_stats()
 
+    def _group_at_row(self, row):
+        """Группа, которая сейчас показана в строке (с учётом сортировки)."""
+        item = self.groups_table.item(row, 1)
+        if item is None:
+            return None
+        group_id = item.data(Qt.ItemDataRole.UserRole)
+        for group in self.filtered_groups:
+            if group['id'] == group_id:
+                return group
+        return None
+
+    def _row_of_group(self, group_id):
+        """Номер строки таблицы с этой группой или -1."""
+        for row in range(self.groups_table.rowCount()):
+            item = self.groups_table.item(row, 1)
+            if item and item.data(Qt.ItemDataRole.UserRole) == group_id:
+                return row
+        return -1
+
+    def _groups_in_table_order(self):
+        """Отфильтрованные группы в том порядке, как они видны на экране."""
+        rows = (self._group_at_row(r)
+                for r in range(self.groups_table.rowCount()))
+        ordered = [g for g in rows if g is not None]
+        if len(ordered) == len(self.filtered_groups):
+            return ordered
+        return list(self.filtered_groups)
+
     def _update_row_in_table(self, group):
-        for i, g in enumerate(self.filtered_groups):
+        # На время обновления сортировку отключаем, иначе строка может
+        # переехать после изменения первой же ячейки.
+        self.groups_table.setSortingEnabled(False)
+        try:
+            self._fill_checked_row(group)
+        finally:
+            self.groups_table.setSortingEnabled(True)
+
+    def _fill_checked_row(self, group):
+        for g in self.filtered_groups:
             if g['id'] == group['id']:
                 g.update({
                     'has_ktp': group['has_ktp'],
@@ -684,6 +740,16 @@ class KTPCheckTab(QWidget):
                     'total_lessons': group['total_lessons'],
                     'is_checked': True,
                 })
+                if group.get('teacher_name'):
+                    g['teacher_name'] = group['teacher_name']
+                i = self._row_of_group(group['id'])
+                if i < 0:
+                    break
+                teacher_item = self.groups_table.item(i, 10)
+                if teacher_item and group.get('teacher_name'):
+                    teacher_item.setText(
+                        group['teacher_name'].replace(', ', '\n'))
+                    teacher_item.setToolTip(group['teacher_name'])
                 green_bg = QColor(209, 250, 229)
                 red_bg = QColor(254, 202, 202)
                 ktp_item = self.groups_table.item(i, 6)
@@ -691,7 +757,13 @@ class KTPCheckTab(QWidget):
                     ktp_item.setText(
                         f"{group['lessons_with_names']} / {group['total_lessons']}"
                     )
-                status_item = self.groups_table.item(i, 7)
+                pct_item = self.groups_table.item(i, 7)
+                if pct_item:
+                    _t = group['total_lessons']
+                    pct_item.setText(
+                        f"{round(100 * group['lessons_with_names'] / _t)}%"
+                        if _t else "—")
+                status_item = self.groups_table.item(i, 8)
                 if status_item:
                     if group['has_ktp']:
                         status_item.setText("✅ Есть КТП")
@@ -703,7 +775,7 @@ class KTPCheckTab(QWidget):
                         status_item.setBackground(red_bg)
                         status_item.setForeground(QColor(153, 27, 27))
                         row_color = red_bg
-                    for col in [1, 2, 3, 4, 5, 6]:
+                    for col in [1, 2, 3, 4, 5, 6, 7, 9, 10]:
                         item = self.groups_table.item(i, col)
                         if item:
                             item.setBackground(row_color)
@@ -778,7 +850,8 @@ class KTPCheckTab(QWidget):
                 searchable = (
                     group.get('name', '').lower() + ' '
                     + group.get('activity_name', '').lower() + ' '
-                    + group.get('activity_short_name', '').lower()
+                    + group.get('activity_short_name', '').lower() + ' '
+                    + group.get('teacher_name', '').lower()
                 )
                 if search_text not in searchable:
                     continue
@@ -790,6 +863,10 @@ class KTPCheckTab(QWidget):
                     continue
             elif status_filter == 'not_checked':
                 if group.get('is_checked'):
+                    continue
+            if self.building_bar.selected_codes():
+                cn = group.get('class_unit_names') or []
+                if not any(self.building_bar.matches(c) for c in cn):
                     continue
             filtered.append(group)
         self.filtered_groups = filtered
@@ -827,7 +904,16 @@ class KTPCheckTab(QWidget):
             # Колонка 1: Название группы
             name_item = QTableWidgetItem(group.get('name', ''))
             name_item.setToolTip(f"ID группы: {group['id']}")
+            # ID хранится в самой строке и переезжает вместе с ней
+            name_item.setData(Qt.ItemDataRole.UserRole, group['id'])
             self.groups_table.setItem(i, 1, name_item)
+
+            # Колонка 10: Учитель
+            teacher_text = group.get('teacher_name') or '—'
+            teacher_item = QTableWidgetItem(
+                teacher_text.replace(', ', '\n'))
+            teacher_item.setToolTip(teacher_text)
+            self.groups_table.setItem(i, 10, teacher_item)
 
             # Колонка 2: Активность
             self.groups_table.setItem(
@@ -855,6 +941,10 @@ class KTPCheckTab(QWidget):
             class_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.groups_table.setItem(i, 4, class_item)
 
+            bld_item = QTableWidgetItem(building_map.codes_for_text(class_text))
+            bld_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.groups_table.setItem(i, 9, bld_item)
+
             # Колонка 5: Учеников
             students_item = QTableWidgetItem(
                 str(group.get('student_count', 0))
@@ -873,7 +963,18 @@ class KTPCheckTab(QWidget):
             ktp_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
             self.groups_table.setItem(i, 6, ktp_item)
 
-            # Колонка 7: Статус
+            # Колонка 7: % КТП
+            if group.get('is_checked') and group.get('total_lessons'):
+                pct = round(100 * group['lessons_with_names']
+                            / group['total_lessons'])
+                pct_text = f"{pct}%"
+            else:
+                pct_text = "—"
+            pct_item = QTableWidgetItem(pct_text)
+            pct_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.groups_table.setItem(i, 7, pct_item)
+
+            # Колонка 8: Статус
             has_ktp = group.get('has_ktp')
             is_checked = group.get('is_checked', False)
             if not is_checked:
@@ -891,9 +992,9 @@ class KTPCheckTab(QWidget):
                 status_item.setBackground(red_bg)
                 status_item.setForeground(QColor(153, 27, 27))
                 row_color = red_bg
-            self.groups_table.setItem(i, 7, status_item)
+            self.groups_table.setItem(i, 8, status_item)
 
-            for col in [1, 2, 3, 4, 5, 6]:
+            for col in [1, 2, 3, 4, 5, 6, 7, 9, 10]:
                 item = self.groups_table.item(i, col)
                 if item:
                     item.setBackground(row_color)
@@ -907,7 +1008,10 @@ class KTPCheckTab(QWidget):
         self.groups_table.setColumnWidth(4, 130)
         self.groups_table.setColumnWidth(5, 80)
         self.groups_table.setColumnWidth(6, 100)
-        self.groups_table.setColumnWidth(7, 140)
+        self.groups_table.setColumnWidth(7, 70)
+        self.groups_table.setColumnWidth(8, 140)
+        self.groups_table.setColumnWidth(9, 80)
+        self.groups_table.setColumnWidth(10, 230)
 
     def on_checkbox_changed(self, state, group):
         group['is_selected'] = (state == Qt.CheckState.Checked.value)
@@ -940,10 +1044,9 @@ class KTPCheckTab(QWidget):
         self.update_selected_count()
 
     def on_row_double_clicked(self, index):
-        row = index.row()
-        if row < 0 or row >= len(self.filtered_groups):
+        group = self._group_at_row(index.row())
+        if group is None:
             return
-        group = self.filtered_groups[row]
         url = group.get('journal_url', '')
         if url:
             try:
@@ -980,8 +1083,9 @@ class KTPCheckTab(QWidget):
             ws = wb.active
             ws.title = "Проверка КТП (ВД)"
             headers = [
-                'ID группы', 'Группа', 'Активность', 'Параллель', 'Класс(ы)',
-                'Учеников', 'Уроков с названиями', 'Всего уроков',
+                'ID группы', 'Группа', 'Активность', 'Учитель', 'Параллель',
+                'Класс(ы)',
+                'Учеников', 'Уроков с названиями', 'Всего уроков', '% КТП',
                 'Статус КТП', 'URL журнала'
             ]
             ws.append(headers)
@@ -1009,7 +1113,7 @@ class KTPCheckTab(QWidget):
                 start_color="F1F5F9", end_color="F1F5F9", fill_type="solid"
             )
 
-            for group in self.filtered_groups:
+            for group in self._groups_in_table_order():
                 if not group.get('is_checked'):
                     status = '❓ Не проверено'
                     fill = gray_fill
@@ -1029,11 +1133,16 @@ class KTPCheckTab(QWidget):
                     group['id'],
                     group.get('name', ''),
                     group.get('activity_name', ''),
+                    group.get('teacher_name', ''),
                     parallel_text,
                     class_text,
                     group.get('student_count', 0),
                     group.get('lessons_with_names', 0),
                     group.get('total_lessons', 0),
+                    (round(100 * group.get('lessons_with_names', 0)
+                           / group['total_lessons'])
+                     if group.get('is_checked') and group.get('total_lessons')
+                     else ''),
                     status,
                     group.get('journal_url', ''),
                 ]
@@ -1044,11 +1153,12 @@ class KTPCheckTab(QWidget):
                     cell.fill = fill
 
             col_widths = {
-                'A': 12, 'B': 25, 'C': 40, 'D': 12, 'E': 20,
-                'F': 10, 'G': 18, 'H': 12, 'I': 15, 'J': 60,
+                'A': 12, 'B': 25, 'C': 40, 'D': 36, 'E': 12, 'F': 20,
+                'G': 10, 'H': 18, 'I': 12, 'J': 9, 'K': 15, 'L': 110,
             }
             for col_letter, width in col_widths.items():
                 ws.column_dimensions[col_letter].width = width
+            building_map.excel_add_column(ws)
             ws.auto_filter.ref = ws.dimensions
             ws.freeze_panes = 'A2'
 
