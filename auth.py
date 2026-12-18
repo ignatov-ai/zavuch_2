@@ -15,6 +15,8 @@ import time
 from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
 
+import auth_common
+
 from paths import (
     SESSIONS_DIR,
     SESSION_FILE,
@@ -215,45 +217,48 @@ class dn_Auth:
 
             cookies_dict = requests.utils.dict_from_cookiejar(self.session.cookies)
 
-            auth_token = cookies_dict.get("auth_token")
+            auth_token = (cookies_dict.get("auth_token")
+                          or cookies_dict.get("aupd_token"))
             profile_id = cookies_dict.get("profile_id")
 
-            if not auth_token:
-                if self._load_auth_data():
-                    auth_token = self.auth_token
-                    profile_id = profile_id or self.profile_id
+            if not auth_token and self._load_auth_data():
+                auth_token = self.auth_token
+                profile_id = profile_id or self.profile_id
+            elif self.auth_data_file.exists():
+                self._load_auth_data()          # номер школы и профиль
+                profile_id = profile_id or self.profile_id
 
-            if not auth_token:
-                return False
-
-            self.auth_token = auth_token
+            self.auth_token = auth_token or ""
             self.profile_id = str(profile_id or "")
             self.pid = self.profile_id
 
-            self.session.cookies.set("auth_token", auth_token,
-                                     domain="dnevnik.mos.ru")
-            if self.profile_id:
-                self.session.cookies.set("profile_id", self.profile_id,
-                                         domain="dnevnik.mos.ru")
+            # Сначала новый портал; токен может и не понадобиться — тогда
+            # хватает cookies
+            ok, _why = auth_common.find_working_token(
+                self.session,
+                [("сохранённый токен", auth_token)] if auth_token else [],
+                self.profile_id, self.aid, lambda m: None)
+            if not ok:
+                # запасной путь — старый портал, пока он отвечает
+                if not auth_token:
+                    return False
+                auth_common.apply_token(self.session, auth_token,
+                                        self.profile_id)
+                sid, _name = auth_common.school_from_old_portal(
+                    self.session, self.timeout)
+                if not sid:
+                    return False
+                self.sid = sid
+                return True
 
-            self.session.headers.update({
-                'Auth-Token': auth_token,
-                'Authorization': f'Bearer {auth_token}',
-            })
-            if self.profile_id:
-                self.session.headers.update({'Profile-Id': self.profile_id})
+            auth_common.prefer_token(self.session, auth_token,
+                                     self.profile_id, self.aid)
 
-            response = self.session.get(
-                urljoin(self.base, "core/api/schools"),
-                timeout=self.timeout
-            )
-
-            if response.status_code == 200:
-                data = response.json()
-                if data:
-                    self.sid = data[0]["id"]
-                    return True
-            return False
+            # название школы со старого портала не обязательно
+            sid, _name = auth_common.school_from_old_portal(self.session)
+            if sid:
+                self.sid = sid
+            return True
 
         except Exception as e:
             print(f"[load_session] Ошибка: {e}", flush=True)
@@ -430,44 +435,9 @@ class dn_Auth:
             log("[+] Кнопка нажата")
             time.sleep(3)
 
-            # 2FA
-            if "methods2" in driver.current_url:
-                log("[+] Требуется 2FA")
-                otp_input = None
-                for by, value in [
-                    (By.CSS_SELECTOR, "input[type='tel']"),
-                    (By.ID, "otp"),
-                    (By.ID, "code"),
-                    (By.CSS_SELECTOR, "input.form-control"),
-                ]:
-                    try:
-                        el = driver.find_element(by, value)
-                        if el.is_displayed():
-                            otp_input = el
-                            break
-                    except Exception:
-                        continue
-
-                if otp_input is None:
-                    raise Exception("Не найдено поле для кода 2FA")
-
-                if totp_key:
-                    import pyotp
-                    code = pyotp.TOTP(totp_key).now()
-                    log(f"[+] TOTP-код: {code}")
-                    time.sleep(1)
-                    otp_input.click()
-                    otp_input.send_keys(code)
-                    log("[+] TOTP-код введён")
-                    time.sleep(3)
-                else:
-                    log("[!] Введите SMS-код вручную в браузере (5 минут).")
-                    end = time.time() + 300
-                    while time.time() < end and "login.mos.ru" in driver.current_url:
-                        time.sleep(1)
-                    if "login.mos.ru" in driver.current_url:
-                        raise Exception("Таймаут ожидания ручного ввода SMS")
-                    log("[+] Вход выполнен вручную")
+            # 2FA (SMS вручную или TOTP): поле для кода необязательно
+            auth_common.wait_login_finished(driver, totp_key, log)
+            log("[+] Вход выполнен")
 
             # Ждём редирект
             log("[i] Жду редирект на school.mos.ru...")
@@ -480,29 +450,16 @@ class dn_Auth:
             log(f"[+] Текущий URL: {driver.current_url}")
             time.sleep(3)
 
-            # Переходим на dnevnik
-            log("[i] Перехожу на dnevnik.mos.ru...")
+            # Старый портал закрыт: остаёмся на school.mos.ru и открываем
+            # журнал, чтобы страница выдала все cookies и токен
+            log("[i] Открываю журнал на school.mos.ru...")
             try:
-                driver.get("https://dnevnik.mos.ru/")
-                end = time.time() + 20
-                opened = False
-                while time.time() < end:
-                    if "dnevnik.mos.ru" in driver.current_url:
-                        log(f"[+] Открыт dnevnik.mos.ru: {driver.current_url}")
-                        opened = True
-                        break
-                    time.sleep(1)
-                if not opened:
-                    log(f"[!] Не удалось открыть dnevnik.mos.ru. URL: {driver.current_url}")
-                    try:
-                        driver.get("https://dnevnik.mos.ru/diary")
-                        time.sleep(5)
-                    except Exception as e:
-                        log(f"[!] /diary тоже не открылся: {e}")
-                time.sleep(5)
-                log(f"[+] Финальный URL: {driver.current_url}")
+                driver.get("https://school.mos.ru/educationmanagement/"
+                           "manage/journals/group")
+                time.sleep(6)
+                log(f"[+] Текущий URL: {driver.current_url}")
             except Exception as e:
-                log(f"[!] Не удалось перейти: {e}")
+                log(f"[!] Не удалось открыть журнал: {e}")
 
             # ============================================================
             #  СОБИРАЕМ COOKIES С ФИЛЬТРАЦИЕЙ
@@ -562,25 +519,8 @@ class dn_Auth:
             for name, domain in sorted(cookie_domains.items()):
                 log(f"    - {name}  ({domain})")
 
-            # Токен из storage
-            token_from_storage = None
-            try:
-                token_from_storage = driver.execute_script("""
-                    return window.sessionStorage.getItem('auth_token')
-                        || window.localStorage.getItem('auth_token')
-                        || window.sessionStorage.getItem('token')
-                        || window.localStorage.getItem('token')
-                        || window.sessionStorage.getItem('access_token')
-                        || window.localStorage.getItem('access_token')
-                        || null;
-                """)
-            except Exception as e:
-                log(f"[!] localStorage/sessionStorage: {e}")
-
-            if token_from_storage:
-                log(f"[+] auth_token найден в storage: {str(token_from_storage)[:30]}...")
-                all_cookies["auth_token"] = token_from_storage
-                cookie_domains["auth_token"] = "storage"
+            token_candidates = auth_common.collect_token_candidates(
+                driver, all_cookies, log)
 
             profile_id = None
             try:
@@ -594,8 +534,8 @@ class dn_Auth:
             if not profile_id:
                 profile_id = all_cookies.get("profile_id")
 
-            log(f"[i] auth_token={'✅' if 'auth_token' in all_cookies else '❌'}, "
-                f"profile_id={profile_id or '❌'}")
+            log(f"[i] Найдено вариантов токена: {len(token_candidates)}, "
+                f"profile_id={profile_id or '—'}")
 
             if not all_cookies:
                 log("[!] Не удалось получить ни одной cookies")
@@ -616,44 +556,38 @@ class dn_Auth:
 
             for name, value in all_cookies.items():
                 domain = cookie_domains.get(name, "")
-                if "school.mos.ru" in domain:
-                    self.session.cookies.set(name, value, domain="school.mos.ru")
-                else:
+                if "dnevnik.mos.ru" in domain:
                     self.session.cookies.set(name, value, domain="dnevnik.mos.ru")
-
-            if "auth_token" in all_cookies:
-                self.auth_token = all_cookies["auth_token"]
-                self.profile_id = str(profile_id or all_cookies.get("profile_id", "") or "")
-                self.pid = self.profile_id
-                self.session.headers.update({
-                    "Auth-Token": self.auth_token,
-                    "Authorization": f"Bearer {self.auth_token}",
-                })
-                if self.pid:
-                    self.session.headers.update({"Profile-Id": self.pid})
-                log(f"[+] Auth-Token установлен, profile_id={self.pid}")
-            else:
-                log("[!] auth_token отсутствует — API вернёт 403")
-
-            # Проверка API
-            log("[i] Проверяю авторизацию: GET core/api/schools")
-            api_ok = False
-            try:
-                response = self.session.get(
-                    urljoin(self.base, "core/api/schools"),
-                    timeout=self.timeout
-                )
-                log(f"[i] HTTP {response.status_code}")
-                if response.status_code == 200:
-                    data = response.json()
-                    if data:
-                        self.sid = data[0]["id"]
-                        log(f"[+] Авторизация успешна! Школа: {data[0].get('name')}")
-                        api_ok = True
                 else:
-                    log(f"[!] HTTP {response.status_code}: {response.text[:200]}")
-            except Exception as e:
-                log(f"[!] Ошибка запроса: {e}")
+                    self.session.cookies.set(name, value, domain="school.mos.ru")
+                    # токен нужен и старому порталу, пока он отвечает
+                    if name in auth_common.TOKEN_NAMES:
+                        self.session.cookies.set(name, value,
+                                                 domain="dnevnik.mos.ru")
+
+            # Проверка на новом портале (обязательная)
+            log("[i] Проверяю авторизацию на school.mos.ru...")
+            api_ok, token = auth_common.find_working_token(
+                self.session, token_candidates, profile_id, self.aid, log)
+            if api_ok:
+                self.profile_id = str(
+                    profile_id or all_cookies.get("profile_id", "") or "")
+                self.pid = self.profile_id
+                if not token and token_candidates:
+                    token = next(
+                        (t for _src, t in token_candidates
+                         if auth_common.prefer_token(
+                             self.session, t, self.profile_id, self.aid)),
+                        "")
+                self.auth_token = token
+                log("[+] Авторизация на новом портале успешна")
+                # старый портал — только за названием школы, не обязательно
+                sid, school = auth_common.school_from_old_portal(self.session)
+                if sid:
+                    self.sid = sid
+                    log(f"[+] Школа: {school}")
+            else:
+                log("[!] Новый портал не принял сессию")
 
             # Профиль для ПДОУ-токена
             authentication_token = ""
@@ -661,7 +595,7 @@ class dn_Auth:
             try:
                 prof_resp = self.session.get(
                     urljoin(self.base, "core/api/profile"),
-                    timeout=self.timeout
+                    timeout=10
                 )
                 if prof_resp.status_code == 200:
                     pdata = prof_resp.json()
@@ -717,7 +651,7 @@ class dn_Auth:
                         pass
                     driver = None
 
-            return api_ok or ("auth_token" in all_cookies)
+            return api_ok
 
         except Exception as e:
             log(f"[!] Ошибка Selenium-авторизации: {e}")
@@ -735,11 +669,7 @@ class dn_Auth:
     #  Резерв: cookies из браузера
     # ================================================================
     def login_from_browser(self, browser='auto'):
-        try:
-            import browser_cookie3
-        except ImportError as e:
-            print(f"[auth] browser_cookie3 недоступен: {e}", flush=True)
-            return False
+        import browser_cookie3
 
         try:
             self.session = requests.Session()
@@ -801,19 +731,13 @@ class dn_Auth:
                     'Profile-Id': self.pid
                 })
 
-            response = self.session.get(
-                urljoin(self.base, "core/api/schools"),
-                timeout=self.timeout
-            )
-
-            if response.status_code != 200:
+            ok, _why = auth_common.check_new_portal(self.session, self.aid)
+            if not ok:
                 return False
 
-            data = response.json()
-            if not data:
-                return False
-
-            self.sid = data[0]["id"]
+            sid, _name = auth_common.school_from_old_portal(self.session)
+            if sid:
+                self.sid = sid
             self.save_session()
             return True
 

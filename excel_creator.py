@@ -280,29 +280,12 @@ def _process_marks_with_medical(marks, lesson_plans, medical_by_student):
             except Exception:
                 continue
 
-    max_ktp_date = None
-    for date_str in ktp_dates:
+    for date_str in dates_from_marks - ktp_dates:
         try:
             day, month, year = date_str.split('.')
-            current = datetime(int(year), int(month), int(day))
-            if max_ktp_date is None or current > max_ktp_date:
-                max_ktp_date = current
-        except Exception:
-            pass
-
-    for date_str in dates_from_marks:
-        try:
-            day, month, year = date_str.split('.')
-            current = datetime(int(year), int(month), int(day))
-
-            if max_ktp_date is None or current > max_ktp_date:
-                day_int = int(day)
-                month_int = int(month)
-                lesson_num = 0
-                all_lessons.add(
-                    (month_int, day_int, date_str, lesson_num,
-                     f"{date_str}_{lesson_num}")
-                )
+            all_lessons.add(
+                (int(month), int(day), date_str, 0, f"{date_str}_0")
+            )
         except Exception:
             continue
 

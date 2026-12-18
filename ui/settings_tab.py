@@ -22,6 +22,7 @@ from PySide6.QtGui import QFont, QColor, QTextCursor
 
 # ==== ПАПКА ====
 from grade_rules import GradeRules
+from ui.update_widget import UpdateGroup
 from paths import (
     SESSIONS_DIR,
     EJD_FILES,
@@ -623,6 +624,10 @@ class SettingsTab(QWidget):
 
         main_layout.addWidget(self._create_grade_rules_group())
 
+        self.update_group = UpdateGroup(self)
+        self.update_group.changed.connect(self.save_settings)
+        main_layout.addWidget(self.update_group)
+
         main_layout.addStretch()
         self.update_year_display()
         self.setStyleSheet(TAB_STYLE)
@@ -1019,6 +1024,7 @@ class SettingsTab(QWidget):
                     self.threshold_avg_spin.value(),
                 'grade_rules': self._grade_rules,
             }
+            settings.update(self.update_group.get_settings())
             with open(self.get_settings_file(), 'w', encoding='utf-8') as f:
                 json.dump(settings, f, ensure_ascii=False, indent=2)
             self.settings_changed.emit(settings)
@@ -1028,6 +1034,7 @@ class SettingsTab(QWidget):
     def load_saved_settings(self):
         settings_file = self.get_settings_file()
         if not settings_file.exists():
+            self.update_group.set_settings({})
             return
         try:
             self._loading_settings = True
@@ -1053,6 +1060,7 @@ class SettingsTab(QWidget):
                 self.threshold_avg_spin.setValue(float(avg))
 
             self._set_grade_rules(GradeRules(settings.get('grade_rules')))
+            self.update_group.set_settings(settings)
         except Exception as e:
             print(f"Ошибка загрузки настроек: {e}")
         finally:

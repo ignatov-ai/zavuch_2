@@ -9,7 +9,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 import building_map
-from grade_rules import current_rules
+from grade_rules import average2, current_rules
 from building_bar import BuildingBar
 
 
@@ -611,8 +611,8 @@ class CheckResultsTab10_11(QWidget):
                         except Exception:
                             pass
 
-                    p1_avg = round(sum(p1_marks) / len(p1_marks), 2) if p1_marks else None
-                    p2_avg = round(sum(p2_marks) / len(p2_marks), 2) if p2_marks else None
+                    p1_avg = average2(sum(p1_marks), len(p1_marks)) if p1_marks else None
+                    p2_avg = average2(sum(p2_marks), len(p2_marks)) if p2_marks else None
 
                     p1_val = student_data.get('П1')
                     p2_val = student_data.get('П2')

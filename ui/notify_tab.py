@@ -13,6 +13,7 @@ from PySide6.QtGui import *
 from ui.console import ConsoleWidget
 import building_map
 from building_bar import BuildingBar
+from grade_rules import average2
 from academic_calendar import AcademicCalendar
 from docx import Document
 from docx.shared import Pt, Inches, Cm
@@ -1123,7 +1124,7 @@ class NotifyTab(QWidget):
                         elif mark == 'НПА' and self.include_npa.isChecked():
                             results['npa'].append(f"{subject} ({period})")
                 if self.include_marks.isChecked() and marks_count > 0:
-                    avg_mark = marks_sum / marks_count
+                    avg_mark = average2(marks_sum, marks_count)
                     if self.include_low_marks.isChecked():
                         if avg_mark < mark_threshold:
                             results['marks'].append(

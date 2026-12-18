@@ -5,6 +5,7 @@
 """
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from PySide6.QtWidgets import *
 from PySide6.QtCore import QThread, Signal, Qt
@@ -66,7 +67,6 @@ class KTPMainCheckThread(QThread):
 
     def run(self):
         try:
-            from concurrent.futures import ThreadPoolExecutor, as_completed
             collector = KTPMainCollector(self.auth)
             collector.log_callback = lambda text: self.log_message.emit(text)
             groups = list(self.groups_to_check)
@@ -101,8 +101,21 @@ class KTPMainCheckThread(QThread):
                     group['lessons_with_names'] = with_names
                     group['total_lessons'] = total_lessons
                     group['is_checked'] = True
-                    self.row_checked.emit(group.copy())
+                    # в таблицу уходят только нужные поля: целая группа
+                    # с данными нового портала слишком вложена для сигнала
+                    self.row_checked.emit({
+                        'id': group.get('id'),
+                        'has_ktp': has_ktp,
+                        'lessons_with_names': with_names,
+                        'total_lessons': total_lessons,
+                        'is_checked': True,
+                        'teacher_name': group.get('teacher_name') or '',
+                    })
                     checked += 1
+            if getattr(collector, 'old_portal', None):
+                self.log_message.emit(
+                    '[KTP-MAIN] ⚠️ Со старого портала dnevnik.mos.ru взято: '
+                    + ', '.join(sorted(collector.old_portal)))
             self.finished.emit(checked)
         except Exception as e:
             import traceback
@@ -686,7 +699,8 @@ class KTPMainCheckTab(QWidget):
             self.progress_bar.setFormat(
                 f"Проверка {current}/{total}: {name[:40]} ({percent}%)"
             )
-            QApplication.processEvents()
+            # processEvents здесь нельзя: при быстрых ответах сигналы
+            # копятся, и вызов вложенно обрабатывает их же (переполнение стека)
 
     def on_row_checked(self, group):
         for g in self.all_groups:

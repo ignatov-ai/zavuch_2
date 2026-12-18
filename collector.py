@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
+from school_api import SchoolApi
 from students_filter import active_students
 
 
@@ -17,6 +18,24 @@ class MarksDataCollector:
         self.lesson_plans_cache = {}    # {group_id: lessons_by_date}
         self.medical_cache = {}         # {student_id: {date: type}}
         self.class_level_cache = {}     # {class_unit_id: level}
+        self.classes_note = ""          # что убрано из списка классов
+        self.notes = []                 # сообщения о загрузке для журнала
+        self._school = None
+
+    @property
+    def school(self):
+        """Запросы к новой версии портала (school.mos.ru)."""
+        if self._school is None:
+            self._school = SchoolApi(self.auth)
+        return self._school
+
+    def _note(self, text):
+        if text not in self.notes:
+            self.notes.append(text)
+
+    def take_notes(self):
+        notes, self.notes = self.notes, []
+        return notes
 
     # ================================================================
     # ПЕРИОДЫ АТТЕСТАЦИИ
@@ -82,12 +101,19 @@ class MarksDataCollector:
     # ================================================================
     def get_lesson_plans(self, group_id):
         """
-        Получение КТП для группы через /jersey/api/calendar_plans.
+        Даты уроков группы: из расписания school.mos.ru, при отказе — из
+        /jersey/api/calendar_plans старого портала.
         Возвращает словарь {date_key: количество_уроков}
         """
         try:
             if group_id in self.lesson_plans_cache:
                 return self.lesson_plans_cache[group_id]
+
+            lessons_by_date = self._schedule_dates(group_id)
+            if lessons_by_date:
+                self.lesson_plans_cache[group_id] = lessons_by_date
+                return lessons_by_date
+            self._note("даты уроков взяты со старого портала")
 
             params = {
                 'group_id': group_id,
@@ -120,6 +146,29 @@ class MarksDataCollector:
         except Exception as e:
             print(f"Ошибка получения КТП: {e}")
             return defaultdict(int)
+
+    def _year_bounds(self):
+        """Первый и последний день выбранного учебного года."""
+        from final_results import year_start
+        y1 = year_start(getattr(self.auth, "aid", None))
+        return date(y1, 9, 1), date(y1 + 1, 8, 31)
+
+    def _schedule_dates(self, group_id):
+        """{дата: число уроков} по расписанию; пусто, если не получено."""
+        from collector_illness import lesson_of
+        first, last = self._year_bounds()
+        slots = defaultdict(set)
+        for item in self.school.schedule(group_id, first, last) or []:
+            other = item.get("group_id") if isinstance(item, dict) else None
+            if other is not None and str(other) != str(group_id):
+                continue
+            lesson = lesson_of(item)
+            if lesson and first <= lesson["date"] <= last:
+                slots[lesson["date"]].add(lesson["slot"])
+        result = defaultdict(int)
+        for day, found in slots.items():
+            result[day.strftime("%d.%m.%Y")] = len(found)
+        return result
 
     # ================================================================
     # МЕДИЦИНСКИЕ РЕКОМЕНДАЦИИ (болезни)
@@ -269,20 +318,87 @@ class MarksDataCollector:
                     parts.append(v)
         return " ".join(parts).strip()
 
-    def get_classes(self):
+    def _own_year(self, data):
+        """(записи выбранного учебного года, сколько чужих отброшено)."""
+        aid = str(getattr(self.auth, "aid", "") or "")
+        own = [c for c in data
+               if not aid or str(c.get("academic_year_id") or aid) == aid]
+        if not own:             # поле значит что-то другое — не отбираем
+            return data, 0
+        return own, len(data) - len(own)
+
+    @staticmethod
+    def _unique_classes(classes):
+        """
+        Убирает повторы одной записи и пустые двойники: класс без учеников,
+        рядом с которым есть одноимённый с учениками (в том же корпусе).
+        Возвращает (классы, повторов, пустых двойников).
+        """
+        by_id, repeated = {}, 0
+        for c in classes:
+            key = c["id"] if c["id"] is not None else object()
+            if key in by_id:
+                repeated += 1
+            else:
+                by_id[key] = c
+        same = defaultdict(list)
+        for c in by_id.values():
+            same[(c["name"].strip(), c["level"], c["is_ndo"])].append(c)
+
+        def twin(a, b):
+            return (a["building_id"] is None or b["building_id"] is None
+                    or a["building_id"] == b["building_id"])
+
+        result, empty = [], 0
+        for c in by_id.values():
+            others = same[(c["name"].strip(), c["level"], c["is_ndo"])]
+            if not c["student_count"] and any(
+                    o["student_count"] and twin(c, o) for o in others):
+                empty += 1
+            else:
+                result.append(c)
+        return result, repeated, empty
+
+    @staticmethod
+    def _classes_report(classes, other_year, repeated, empty):
+        parts = []
+        if other_year:
+            parts.append(f"другого учебного года — {other_year}")
+        if repeated:
+            parts.append(f"повторов — {repeated}")
+        if empty:
+            parts.append(f"пустых двойников — {empty}")
+        text = "Убрано лишних записей: " + ", ".join(parts) if parts else ""
+        count = defaultdict(list)
+        for c in classes:
+            count[(c["name"], c["is_ndo"])].append(c)
+        left = [f"{name} (ID {', '.join(str(c['id']) for c in found)})"
+                for (name, _), found in count.items() if len(found) > 1]
+        if left:
+            text += (". " if text else "") + (
+                "Портал отдаёт одноимённые классы, оставлены все: "
+                + "; ".join(left[:10]))
+        return text
+
+    def get_classes(self, remember_buildings=True):
         """Получение списка всех классов школы (только 1-11 классы)"""
         try:
-            data = self.auth.fetch(
-                "core/api/class_units",
-                params={
-                    'with_home_based': 'true',
-                    'academic_year_id': self.auth.aid,
-                }
-            )
+            data = self.school.class_units()
+            if not data:                 # новый портал не ответил
+                data = self.auth.fetch(
+                    "core/api/class_units",
+                    params={
+                        'with_home_based': 'true',
+                        'academic_year_id': self.auth.aid,
+                    }
+                )
+                if data:
+                    self._note("список классов взят со старого портала")
 
             if not data:
                 return []
 
+            data, other_year = self._own_year(data)
             classes = []
             for cl in data:
                 class_name = cl.get("name", "").upper()
@@ -300,6 +416,9 @@ class MarksDataCollector:
                     "building_id": cl.get("building_id"),
                     "building": self._class_building_text(cl),
                 })
+            classes, repeated, empty = self._unique_classes(classes)
+            self.classes_note = self._classes_report(
+                classes, other_year, repeated, empty)
 
             need_dict = any(not c["building"] and c["building_id"] is not None
                             for c in classes)
@@ -309,11 +428,12 @@ class MarksDataCollector:
                 if txt and not c["building"]:
                     c["building"] = txt
                 c["building_code"] = self.building_code(txt)
-            try:                       # запоминаем «класс → корпус»
-                import building_map
-                building_map.update_from_classes(classes)
-            except Exception:
-                pass
+            if remember_buildings:     # запоминаем «класс → корпус»
+                try:
+                    import building_map
+                    building_map.update_from_classes(classes)
+                except Exception:
+                    pass
             return classes
 
         except Exception:
@@ -453,7 +573,7 @@ class MarksDataCollector:
     # ================================================================
     # УЧЕНИКИ ГРУППЫ
     # ================================================================
-    def get_students_for_group(self, group_id, class_id):
+    def get_students_for_group(self, group_id, class_id, subject_id=None):
         """Получение списка учеников для группы с итоговыми отметками и ГПА"""
         try:
             if class_id not in self.class_level_cache:
@@ -468,21 +588,33 @@ class MarksDataCollector:
                 else:
                     self.class_level_cache[class_id] = 0
 
-            data = self.auth.fetch(
-                "core/api/student_profiles",
-                params={
-                    'academic_year_id': self.auth.aid,
-                    'class_unit_ids': class_id,
-                    'group_ids': group_id,
-                    'per_page': 1000,
-                    'pid': self.auth.pid,
-                    'with_archived_groups': 'true',
-                    'with_final_marks': 'true',
-                    'with_groups': 'true',
-                    'with_home_based': 'true',
-                }
-            ) or []
+            data = self.school.students(class_id, group_id)
+            if data is None:
+                data = self.auth.fetch(
+                    "core/api/student_profiles",
+                    params={
+                        'academic_year_id': self.auth.aid,
+                        'class_unit_ids': class_id,
+                        'group_ids': group_id,
+                        'per_page': 1000,
+                        'pid': self.auth.pid,
+                        'with_archived_groups': 'true',
+                        'with_final_marks': 'true',
+                        'with_groups': 'true',
+                        'with_home_based': 'true',
+                    }
+                )
+                if data is None:
+                    self._note(f"ученики группы {group_id} не загружены")
+                    return []
+                self._note("ученики взяты со старого портала")
             data = active_students(data)      # без выбывших
+
+            # отметки других предметов не берём, если предмет различим
+            by_subject = subject_id is not None and any(
+                m.get('subject_id') == subject_id
+                for s in data for m in s.get('final_marks') or [])
+            from final_results import parse_final_value
 
             for student in data:
                 student_class_level = self.class_level_cache.get(class_id, 0)
@@ -504,30 +636,14 @@ class MarksDataCollector:
                 gpa_mark = ''
                 attestation_mark = ''
 
-                for mark in student.get('final_marks', []):
+                for mark in student.get('final_marks') or []:
+                    if by_subject and mark.get('subject_id') not in (
+                            None, subject_id):
+                        continue
                     period_id = mark.get('attestation_period_id')
-                    value_obj = mark.get('value', {})
                     mark_type = mark.get('mark_type', '')
-
-                    if isinstance(value_obj, dict):
-                        value = value_obj.get('parsedValue') or value_obj.get('source')
-                    else:
-                        value = value_obj
-
-                    if value == 'А/З' or (isinstance(value, str) and 'А/З' in value):
-                        mark_value = 'А/З'
-                    elif value is not None:
-                        try:
-                            if isinstance(value, (int, float)) or (
-                                isinstance(value, str)
-                                and value.replace('.', '').isdigit()
-                            ):
-                                mark_value = str(int(float(value)))
-                            else:
-                                mark_value = str(value)
-                        except Exception:
-                            mark_value = str(value)
-                    else:
+                    mark_value = parse_final_value(mark)
+                    if mark_value is None:
                         continue
 
                     if mark_type == 'intermediate_attestation':
@@ -561,119 +677,98 @@ class MarksDataCollector:
     def get_students_for_class(self, class_id):
         """Все обучающиеся класса (по всем подгруппам), без выбывших."""
         try:
-            data = self.auth.fetch(
-                "core/api/student_profiles",
-                params={
-                    'academic_year_id': self.auth.aid,
-                    'class_unit_ids': class_id,
-                    'per_page': 1000,
-                    'pid': self.auth.pid,
-                    'with_home_based': 'true',
-                }
-            ) or []
+            data = self.school.class_students(class_id)
+            if data is None:
+                data = self.auth.fetch(
+                    "core/api/student_profiles",
+                    params={
+                        'academic_year_id': self.auth.aid,
+                        'class_unit_ids': class_id,
+                        'per_page': 1000,
+                        'pid': self.auth.pid,
+                        'with_home_based': 'true',
+                    }
+                ) or []
             return active_students(data)
         except Exception as e:
             print(f"Ошибка получения учеников класса: {e}")
             return []
 
+    def _old_attendances(self, group_id, class_level, first, last):
+        """Пропуски со старого портала, все страницы; None при сбое."""
+        result, seen = [], set()
+        for page in range(1, 300):
+            params = {
+                'academic_year_id': self.auth.aid,
+                'group_ids': group_id,
+                'start_at': first.strftime("%d.%m.%Y"),
+                'stop_at': last.strftime("%d.%m.%Y"),
+                'page': page,
+                'per_page': 50,
+                'pid': self.auth.pid,
+            }
+            if class_level:
+                params['class_level_id'] = class_level
+            data = self.auth.fetch("core/api/attendances", params=params)
+            if isinstance(data, dict):
+                data = data.get('items')
+            if data is None:
+                return None
+            new = [r for r in data if r.get('id') is None
+                   or r.get('id') not in seen]
+            if not new:
+                break
+            seen.update(r.get('id') for r in new)
+            result.extend(new)
+        return result
+
     # ================================================================
     # ОТМЕТКИ + ПРОПУСКИ ГРУППЫ
     # ================================================================
-    def get_marks_for_group(self, group_id):
+    def get_marks_for_group(self, group_id, class_level=None):
         """
-        Получение всех отметок и пропусков для группы.
+        Получение всех отметок и пропусков для группы за выбранный учебный год:
+        с school.mos.ru, при отказе — со старого портала.
         Сохраняет все отметки за одну дату (через запятую в одной ячейке).
         Формат ячейки: "н,б,5(1),4(2К)".
+        Возвращает None, если отметки не отдал ни один из порталов.
         """
         try:
-            all_records = []
-            now = datetime.now()
+            from final_results import fetch_marks
+            first, last = self._year_bounds()
 
-            if now.month >= 9:
-                start_date = f"01.09.{now.year}"
-                end_date = f"31.08.{now.year + 1}"
-            else:
-                start_date = f"01.09.{now.year - 1}"
-                end_date = f"31.08.{now.year}"
+            # 1. ОТМЕТКИ
+            marks = self.school.marks([group_id], class_level, first.year)
+            if marks is None:
+                marks = fetch_marks(self.auth, [group_id], first.year)
+                if marks is None:
+                    return None
+                self._note("отметки взяты со старого портала")
+            all_records = [dict(m, record_type='mark') for m in marks
+                           if not m.get('deleted_by')]
 
-            # 1. ЗАПРАШИВАЕМ ОТМЕТКИ
-            page = 1
-            per_page = 1000
-
-            while True:
-                params = {
-                    'created_at_from': start_date,
-                    'created_at_to': end_date,
-                    'group_ids': group_id,
-                    'per_page': per_page,
-                    'page': page,
-                    'pid': self.auth.pid,
-                }
-
-                page_data = self.auth.fetch("core/api/marks", params=params)
-
-                if not page_data:
-                    break
-
-                for record in page_data:
-                    record['record_type'] = 'mark'
-
-                all_records.extend(page_data)
-
-                if len(page_data) < per_page:
-                    break
-
-                page += 1
-
-            # 2. ЗАПРАШИВАЕМ ПРОПУСКИ
-            possible_endpoints = [
-                ("core/api/absences", {'group_ids': group_id}),
-                ("core/api/attendances", {'group_ids': group_id}),
-                ("core/api/student_absences", {'group_ids': group_id}),
-            ]
-
-            for endpoint, base_params in possible_endpoints:
-                try:
-                    params = base_params.copy()
-                    params.update({
-                        'date_from': start_date,
-                        'date_to': end_date,
-                        'per_page': 1000,
-                        'pid': self.auth.pid,
-                    })
-
-                    if 'academic_year_id' not in params and hasattr(self.auth, 'aid'):
-                        params['academic_year_id'] = self.auth.aid
-
-                    absences_data = self.auth.fetch(endpoint, params=params)
-
-                    if absences_data:
-                        for record in absences_data:
-                            record['record_type'] = 'absence'
-
-                            student_id = (
-                                record.get('student_id')
-                                or record.get('student_profile_id')
-                                or record.get('person_id')
-                            )
-
-                            absence_date = (
-                                record.get('date')
-                                or record.get('absence_date')
-                                or record.get('lesson_date')
-                            )
-
-                            if student_id and absence_date:
-                                record['student_profile_id'] = student_id
-                                record['date'] = absence_date
-                                record['name'] = 'н'
-                                record['weight'] = 0
-                                all_records.append(record)
-
-                        break
-
-                except Exception:
-                    continue
+            # 2. ПРОПУСКИ
+            absences = None
+            if class_level:
+                absences = self.school.attendances(
+                    group_id, class_level, first, last)
+            if absences is None:
+                absences = self._old_attendances(
+                    group_id, class_level, first, last)
+                if absences is None:
+                    self._note(f"пропуски группы {group_id} не загружены — "
+                               f"в файле их нет")
+                else:
+                    self._note("пропуски взяты со старого портала")
+            for record in absences or []:
+                student_id = (
+                    record.get('student_profile_id')
+                    or record.get('student_id')
+                )
+                if student_id and record.get('date'):
+                    all_records.append(dict(
+                        record, record_type='absence', name='н', weight=0,
+                        student_profile_id=student_id))
 
             # 3. ГРУППИРУЕМ ПО УЧЕНИКУ И ДАТЕ
             grouped_by_student_date = defaultdict(list)

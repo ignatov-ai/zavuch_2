@@ -18,6 +18,8 @@ from pathlib import Path
 import requests
 from urllib.parse import urljoin
 
+import auth_common
+
 from PySide6.QtCore import QThread, Signal
 
 from paths import (
@@ -224,38 +226,8 @@ class AuthWorker(QThread):
             submit.click()
             time.sleep(3)
 
-            # 2FA
-            if "methods2" in driver.current_url:
-                otp_input = None
-                for by, value in [
-                    (By.CSS_SELECTOR, "input[type='tel']"),
-                    (By.ID, "otp"),
-                    (By.ID, "code"),
-                    (By.CSS_SELECTOR, "input.form-control"),
-                ]:
-                    try:
-                        el = driver.find_element(by, value)
-                        if el.is_displayed():
-                            otp_input = el
-                            break
-                    except Exception:
-                        continue
-
-                if otp_input is None:
-                    raise Exception("Не найдено поле для кода 2FA")
-
-                if self.totp_key:
-                    import pyotp
-                    code = pyotp.TOTP(self.totp_key).now()
-                    otp_input.click()
-                    otp_input.send_keys(code)
-                    time.sleep(3)
-                else:
-                    end = time.time() + 300
-                    while time.time() < end and "login.mos.ru" in driver.current_url:
-                        time.sleep(1)
-                    if "login.mos.ru" in driver.current_url:
-                        raise Exception("Таймаут ожидания ручного ввода SMS")
+            # 2FA (SMS вручную или TOTP): поле для кода необязательно
+            auth_common.wait_login_finished(driver, self.totp_key, self._log)
 
             # Ждём редирект
             end = time.time() + 60
@@ -264,6 +236,12 @@ class AuthWorker(QThread):
                     break
                 time.sleep(1)
             time.sleep(3)
+            try:
+                driver.get("https://school.mos.ru/educationmanagement/"
+                           "manage/journals/group")
+                time.sleep(6)
+            except Exception as e:
+                self._log(f"[!] Не удалось открыть журнал: {e}")
 
             # Собираем cookies с фильтрацией
             all_cookies = {}
@@ -280,18 +258,8 @@ class AuthWorker(QThread):
             except Exception as e:
                 self._log(f"[!] CDP getAllCookies: {e}")
 
-            # Токен
-            auth_token = None
-            try:
-                auth_token = driver.execute_script("""
-                    return window.sessionStorage.getItem('auth_token')
-                        || window.localStorage.getItem('auth_token')
-                        || window.sessionStorage.getItem('token')
-                        || window.localStorage.getItem('token')
-                        || null;
-                """)
-            except Exception:
-                pass
+            candidates = auth_common.collect_token_candidates(
+                driver, all_cookies, self._log)
 
             profile_id = None
             try:
@@ -302,17 +270,12 @@ class AuthWorker(QThread):
                 """)
             except Exception:
                 pass
+            profile_id = profile_id or all_cookies.get("profile_id")
 
-            if not auth_token:
-                for c in driver.get_cookies():
-                    if c.get("name") in ("auth_token", "token", "access_token"):
-                        auth_token = c.get("value")
-                        break
+            self._log(f"[i] Вариантов токена: {len(candidates)}, "
+                      f"profile_id={profile_id or '—'}, "
+                      f"cookies={len(all_cookies)}")
 
-            self._log(f"[i] auth_token={'✅' if auth_token else '❌'}, "
-                      f"profile_id={profile_id or '—'}, cookies={len(all_cookies)}")
-
-            # Session
             session = requests.Session()
             session.headers.update({
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -321,28 +284,29 @@ class AuthWorker(QThread):
                 "Accept": "application/json, text/plain, */*",
             })
             for name, value in all_cookies.items():
-                for dom in ("dnevnik.mos.ru", "school.mos.ru"):
+                for dom in ("school.mos.ru", "dnevnik.mos.ru"):
                     session.cookies.set(name, value, domain=dom)
 
-            if auth_token:
-                session.headers["Auth-Token"] = auth_token
-                session.headers["Authorization"] = f"Bearer {auth_token}"
+            # Проверка на новом портале (обязательная)
+            ok, auth_token = auth_common.find_working_token(
+                session, candidates, profile_id, "14", self._log)
+            if not ok:
+                self.finished_err.emit(
+                    "Новый портал school.mos.ru не принял вход. Журнал "
+                    "входа выше показывает, какие варианты токена были "
+                    "проверены.")
+                return
+            if not auth_token:
+                auth_token = next(
+                    (t for _src, t in candidates
+                     if auth_common.prefer_token(
+                         session, t, profile_id, "14")), "")
             if profile_id:
                 session.headers["Profile-Id"] = str(profile_id)
 
-            # Проверка
-            resp = session.get("https://dnevnik.mos.ru/core/api/schools", timeout=20)
-            self._log(f"[i] HTTP {resp.status_code}")
-            if resp.status_code != 200:
-                self.finished_err.emit(f"HTTP {resp.status_code}: {resp.text[:200]}")
-                return
-
-            data = resp.json()
-            if not data:
-                self.finished_err.emit("Пустой ответ API")
-                return
-
-            school_name = data[0].get("name", "?")
+            sid, old_name = auth_common.school_from_old_portal(session)
+            school_name = old_name or "школа не определена"
+            data = [{"id": sid or "", "name": school_name}]
             self._log(f"[+] Авторизация успешна! Школа: {school_name}")
 
             # Сохраняем

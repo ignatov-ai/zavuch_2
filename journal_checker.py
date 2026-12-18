@@ -6,7 +6,7 @@ from openpyxl.styles import Alignment, Font, PatternFill, Border, Side
 from openpyxl.utils import get_column_letter
 from collections import defaultdict
 
-from grade_rules import current_rules
+from grade_rules import average2, current_rules
 from academic_calendar import AcademicCalendar  # Добавляем импорт
 
 
@@ -155,7 +155,7 @@ class JournalChecker:
         """Вычисляет средний балл"""
         if marks_count == 0:
             return 0
-        return round(marks_sum / marks_count, 2)
+        return average2(marks_sum, marks_count)
 
     def get_grade_from_average(self, avg_mark):
         """Определяет итоговую отметку по среднему баллу"""

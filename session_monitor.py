@@ -29,6 +29,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import auth_common
+
 import requests
 
 
@@ -211,33 +213,19 @@ def verify_and_save(source: dict) -> bool:
     for name, value in cookies.items():
         session.cookies.set(name, value, domain="dnevnik.mos.ru")
         session.cookies.set(name, value, domain="school.mos.ru")
+        session.cookies.set(name, value, domain="school.mos.ru")
     session.cookies.set("auth_token", auth_token, domain="dnevnik.mos.ru")
     if profile_id:
         session.cookies.set("profile_id", str(profile_id), domain="dnevnik.mos.ru")
 
-    try:
-        resp = session.get("https://dnevnik.mos.ru/core/api/schools", timeout=15)
-    except Exception as e:
-        log(f"[API] Ошибка запроса: {e}")
+    ok, why = auth_common.check_new_portal(session, "14")
+    if not ok:
+        log(f"[API] Новый портал не принял токен: {why}")
         return False
 
-    if resp.status_code != 200:
-        log(f"[API] HTTP {resp.status_code} — токен не принят")
-        log(f"[API] Тело: {resp.text[:200]}")
-        return False
-
-    try:
-        data = resp.json()
-    except Exception:
-        log("[API] Не JSON в ответе")
-        return False
-
-    if not data:
-        log("[API] Пустой ответ")
-        return False
-
-    school_name = data[0].get("name", "?")
-    sid = data[0].get("id", "")
+    sid, school_name = auth_common.school_from_old_portal(session)
+    sid = sid or ""
+    school_name = school_name or "школа не определена"
 
     try:
         with open(SESSION_FILE, "wb") as f:

@@ -4,13 +4,15 @@
 Онлайн-проверка накопляемости, средних баллов, КР и пропусков.
 
 Логика:
-  • Отметки — /core/api/marks по group_ids класса.
+  • Отметки — school.mos.ru (core/teacher/v1/marks), отдельно по каждому
+    предмету; при отказе — старый портал. Удалённые не учитываются.
   • Ученики — school.mos.ru (при отказе — старый портал).
   • Переведённый из другого класса или подгруппы: учитываются и отметки из
     прежних групп по предмету (на портале их показывает значок «глаз») — в
     числе отметок, среднем балле и КР. Пропуски из другого класса не входят.
-  • Пропуски — /core/api/attendances с group_ids журнала (так же, как делает
-    сам портал), постранично по 50. Запись: student_profile_id,
+  • Пропуски — school.mos.ru (core/teacher/v1/attendances) с group_ids
+    журнала; при отказе — старый /core/api/attendances, постранично по 50.
+    Запись: student_profile_id,
     schedule_lesson_id, date, absence_reason_id, nonattendance_reason_id.
     «б» — пропуск с причиной «болезнь» (nonattendance_reason_id из
     SICK_NONATTENDANCE_IDS_DEFAULT, по умолчанию 6; уточняется по справочнику
@@ -47,7 +49,7 @@ from openpyxl.utils import get_column_letter
 from paths import SETTINGS_FILE
 from ui.class_picker import ClassPicker, buildings_summary
 import building_map
-from grade_rules import current_rules, round2
+from grade_rules import average2, current_rules
 import final_results
 from school_api import SchoolApi
 
@@ -163,6 +165,15 @@ def is_control_work_by_name(course_lesson_name: str,
     if "контрольная работа" in norm.lower():
         return True
     return False
+
+
+def average_text(score_sum, weight_sum):
+    """Расчёт среднего балла для сверки с порталом."""
+    exact = f"{score_sum / weight_sum:.4f}".replace(".", ",")
+    return (f"сумма отметок с учётом веса {score_sum} ÷ сумма весов "
+            f"{weight_sum} = {exact} → "
+            + f"{average2(score_sum, weight_sum):.2f}".replace(".", ",")
+            + " (округление как на school.mos.ru)")
 
 
 def mark_value_to_int(mark: dict):
@@ -315,6 +326,9 @@ class OnlineClassesLoadThread(QThread):
             classes = collector.get_classes() or []
             classes = [c for c in classes if 1 <= c.get("level", 0) <= 11]
             self.log.emit(f"[Online] Получено классов: {len(classes)}")
+            note = getattr(collector, "classes_note", "")
+            if note:
+                self.log.emit(f"[Online] {note}")
             self.finished.emit(classes)
         except Exception as e:
             import traceback
@@ -334,8 +348,13 @@ class OnlineCheckJournalsThread(QThread):
     incomplete = Signal(list)        # что не удалось учесть
 
     def __init__(self, auth, selected_classes, period_start, period_end,
-                 curriculum_data, academic_year_id):
+                 curriculum_data, academic_year_id, only_subjects=None):
         super().__init__()
+        # {класс: {предметы}} — перепроверка отмеченных строк; None — всё
+        self.only_subjects = only_subjects
+        self.completed = set()       # классы, загруженные без пробелов
+        self.problems = []
+        self._failed = set()         # что не загрузилось в текущем классе
         self.auth = auth
         self.selected_classes = selected_classes
         self.period_start = period_start
@@ -350,33 +369,6 @@ class OnlineCheckJournalsThread(QThread):
     # ------------------------------------------------------------
     # Запросы
     # ------------------------------------------------------------
-    def _fetch_marks(self, group_ids, start_str, end_str):
-        ids_param = ",".join(str(g) for g in group_ids)
-        all_marks = []
-        page = 1
-        per_page = 1000
-        while True:
-            params = {
-                "created_at_from": start_str,
-                "created_at_to": end_str,
-                "group_ids": ids_param,
-                "page": page,
-                "per_page": per_page,
-                "pid": self.auth.pid,
-            }
-            try:
-                data = self.auth.fetch("core/api/marks", params=params) or []
-            except Exception as e:
-                self.log.emit(f"[Online] ❌ /core/api/marks: {e}")
-                break
-            if not data:
-                break
-            all_marks.extend(data)
-            if len(data) < per_page:
-                break
-            page += 1
-        return all_marks
-
     # Причина «болезнь». По данным портала: у пропусков «по болезни»
     # absence_reason_id=1 и nonattendance_reason_id=6; пропуски без причины
     # (absence_reason_id=2) в журнале отображаются как «н». Если справочник
@@ -452,14 +444,33 @@ class OnlineCheckJournalsThread(QThread):
         cache = self.__dict__.get("_att_cache")
         if cache is None:
             cache = self._att_cache = {}
+        # области, пропуски которых загрузились не полностью
+        broken = self.__dict__.setdefault("_att_broken", set())
         state = {}
         for scope in scopes:
             key = (tuple(sorted(scope)), start_str, end_str)
+            if key in broken:
+                self._failed.add("пропуски")
             if key in cache or key in state:
                 continue
             state[key] = {"ids": ",".join(str(g) for g in key[0]),
                           "seen": set(), "out": [], "next": 1,
                           "done": False}
+
+        # сначала новый портал; что он не отдал — берём со старого
+        api = self.__dict__.get("_school")
+        if api is not None and state:
+            first, last = parse_date_str(start_str), parse_date_str(end_str)
+            futures = {
+                key: pool.submit(api.attendances, st["ids"], class_level_id,
+                                 first, last)
+                for key, st in state.items()}
+            for key, future in futures.items():
+                data = future.result()
+                if data is not None:
+                    cache[key] = data
+                    del state[key]
+        from_old = set(state) if api is not None else set()
 
         while self._is_running:
             active = [(k, st) for k, st in state.items() if not st["done"]]
@@ -479,6 +490,8 @@ class OnlineCheckJournalsThread(QThread):
                 for pg in sorted(results[k]):
                     data = results[k][pg]
                     if data is None:
+                        self._failed.add("пропуски")
+                        broken.add(k)
                         if pg == 1:
                             self.log.emit(
                                 f"[Online] ⚠ /core/api/attendances (группы "
@@ -505,6 +518,8 @@ class OnlineCheckJournalsThread(QThread):
                         break
         for key, st in state.items():
             cache[key] = st["out"]
+        if from_old - broken:
+            self._old_attendances = True
 
     def _fetch_attendances(self, group_ids, class_level_id,
                            start_str, end_str):
@@ -519,6 +534,46 @@ class OnlineCheckJournalsThread(QThread):
         return cache[key]
 
     def _fetch_lesson_plans(self, group_ids):
+        """Названия контрольных работ по группам: из расписания
+        school.mos.ru, а для групп, где оно не получено, — из КТП
+        старого портала."""
+        api = self.__dict__.get("_school")
+        ktp_map = defaultdict(set)
+        left = list(group_ids)
+        if api is not None and left:
+            from datetime import date
+            y1 = final_results.year_start(self.academic_year_id)
+            first, last = date(y1, 9, 1), date(y1 + 1, 8, 31)
+            with ThreadPoolExecutor(max_workers=self.WORKERS) as pool:
+                futures = {g: pool.submit(api.schedule, g, first, last)
+                           for g in left}
+                left = []
+                for gid, future in futures.items():
+                    try:
+                        items = future.result()
+                    except Exception:
+                        items = None
+                    if items is None:
+                        left.append(gid)
+                        continue
+                    ktp_map[gid]            # группа без КР тоже получена
+                    for item in items:
+                        name = _normalize_lesson_name(
+                            item.get("lesson_name") if isinstance(item, dict)
+                            else "")
+                        if (name and item.get("is_test_planned")
+                                and "контрольная работа" in name.lower()):
+                            ktp_map[gid].add(name)
+            if left:
+                self.log.emit(
+                    f"[Online] ⚠ КТП {len(left)} групп взято со старого "
+                    f"портала")
+        if left:
+            for gid, names in self._fetch_old_lesson_plans(left).items():
+                ktp_map[gid].update(names)
+        return ktp_map
+
+    def _fetch_old_lesson_plans(self, group_ids):
         ids_param = ",".join(str(g) for g in group_ids)
         all_plans = []
         page = 1
@@ -536,12 +591,11 @@ class OnlineCheckJournalsThread(QThread):
                 "with_modules": "true",
                 "with_topics": "true",
             }
-            try:
-                data = self.auth.fetch(
-                    "jersey/api/lesson_plans", params=params
-                ) or []
-            except Exception as e:
-                self.log.emit(f"[Online] ❌ /jersey/api/lesson_plans: {e}")
+            data = self._get_json("jersey/api/lesson_plans", params)
+            if data is None:
+                self._failed.add("КТП")
+                self.log.emit(
+                    "[Online] ❌ /jersey/api/lesson_plans: нет ответа")
                 break
             if not data:
                 break
@@ -627,10 +681,11 @@ class OnlineCheckJournalsThread(QThread):
 
             total = len(self.selected_classes)
             rows = 0
-            api = SchoolApi(collector.auth)
+            api = self._school = SchoolApi(collector.auth)
             y1 = final_results.year_start(self.academic_year_id)
             problems = []
             old_students = False     # были ли ученики со старого портала
+            old_mark_subjects = []   # где отметки взяты со старого портала
 
             start_str = self.period_start.strftime("%d.%m.%Y")
             end_str = self.period_end.strftime("%d.%m.%Y")
@@ -644,6 +699,7 @@ class OnlineCheckJournalsThread(QThread):
                 class_id = class_info.get("id")
                 class_level = class_info.get("level", 0)
                 self.progress.emit(idx + 1, total, class_name)
+                self._failed = set()
 
                 try:
                     groups = collector.get_groups_for_class(class_id) or []
@@ -660,6 +716,18 @@ class OnlineCheckJournalsThread(QThread):
                     if g.get("is_ndo"):
                         continue
                     valid_groups.append(g)
+
+                if self.only_subjects is not None:
+                    # все подгруппы нужных предметов: отметки и пропуски
+                    # ученика считаются по ним вместе
+                    wanted = self.only_subjects.get(class_name, set())
+                    valid_groups = [
+                        g for g in valid_groups
+                        if final_results.subject_of(g) in wanted]
+                    if not valid_groups:
+                        problems.append(
+                            f"{class_name}: не получены журналы отмеченных "
+                            f"предметов")
 
                 if not valid_groups:
                     continue
@@ -684,10 +752,15 @@ class OnlineCheckJournalsThread(QThread):
                         g.get("subject_name") or g.get("name", "") or ""
                     ).strip().lower() == "математика")
                 ]
+                subject_groups = defaultdict(list)
+                for g in work_groups:
+                    subject_groups[final_results.subject_of(g)].append(g)
                 with ThreadPoolExecutor(max_workers=self.WORKERS) as pool:
-                    f_marks = pool.submit(self._fetch_marks,
-                                          request_group_ids,
-                                          start_str, end_str)
+                    f_marks = {
+                        subject: pool.submit(
+                            final_results.load_marks, api, collector.auth,
+                            items, class_info, y1)
+                        for subject, items in subject_groups.items()}
                     f_plans = pool.submit(self._fetch_lesson_plans,
                                           request_group_ids)
                     f_students = {
@@ -704,7 +777,33 @@ class OnlineCheckJournalsThread(QThread):
                     self._prefetch_attendances(
                         pool, [subgroup_scope[g["id"]] for g in work_groups],
                         class_level, start_str, end_str)
-                    marks = f_marks.result()
+                    marks, seen_marks = [], set()
+                    no_marks = set()     # предметы без отметок из-за сбоя
+                    for subject, future in f_marks.items():
+                        try:
+                            data, old = future.result()
+                        except Exception as e:
+                            self.log.emit(
+                                f"[Online] ❌ {class_name}, {subject}: "
+                                f"отметки — {e}")
+                            data, old = None, False
+                        if data is None:
+                            self._failed.add("отметки")
+                            no_marks.add(subject)
+                            problems.append(
+                                f"{class_name}, {subject}: не загружены "
+                                f"отметки, строки не выведены")
+                            continue
+                        if old:
+                            old_mark_subjects.append(
+                                f"{class_name} {subject}")
+                        for m in data:
+                            mark_id = m.get("id")
+                            if mark_id is not None:
+                                if mark_id in seen_marks:
+                                    continue
+                                seen_marks.add(mark_id)
+                            marks.append(m)
                     ktp_map = f_plans.result()
                     students_by_group = {}
                     for group in work_groups:
@@ -717,6 +816,7 @@ class OnlineCheckJournalsThread(QThread):
                                 f"{gid} — {e}")
                             data, old = None, False
                         if data is None:
+                            self._failed.add("ученики")
                             problems.append(
                                 f"{class_name}, "
                                 f"{final_results.subject_of(group)}: не "
@@ -748,9 +848,19 @@ class OnlineCheckJournalsThread(QThread):
                     f"отметок={len(marks)}, КТП-групп={len(ktp_map)}"
                 )
 
+                # при перепроверке неполные данные не заменяют прежние
+                if self.only_subjects is not None and self._failed:
+                    problems.append(
+                        f"{class_name}: не загружены "
+                        f"{', '.join(sorted(self._failed))} — строки класса "
+                        f"оставлены прежними")
+                    continue
+
                 for group in valid_groups:
                     if not self._is_running:
                         break
+                    if final_results.subject_of(group) in no_marks:
+                        continue
                     try:
                         rows += self._process_group(
                             collector, class_name, class_level,
@@ -760,11 +870,19 @@ class OnlineCheckJournalsThread(QThread):
                             additions, missed
                         )
                     except Exception as e:
+                        self._failed.add("часть журналов")
                         self.log.emit(
                             f"[Online] ❌ {class_name} / "
                             f"{group.get('subject_name', '?')}: {e}"
                         )
                         continue
+
+                if self._is_running and not self._failed:
+                    self.completed.add(class_name)
+                elif self.only_subjects is not None and self._is_running:
+                    problems.append(
+                        f"{class_name}: не обработана часть журналов — "
+                        f"строки класса оставлены прежними")
 
             if self.__dict__.get("_reason_stat"):
                 self.log.emit(
@@ -773,12 +891,25 @@ class OnlineCheckJournalsThread(QThread):
                     + ", ".join(f"{k}: {v}" for k, v in
                                 sorted(self._reason_stat.items(),
                                        key=lambda kv: str(kv[0]))))
+            if old_mark_subjects:
+                shown = ", ".join(old_mark_subjects[:5])
+                if len(old_mark_subjects) > 5:
+                    shown += f" и ещё {len(old_mark_subjects) - 5}"
+                problems.append(
+                    f"Отметки взяты со старого портала ({shown}): они могут "
+                    f"отличаться от нового журнала")
+            if self.__dict__.get("_old_attendances"):
+                self.log.emit(
+                    "[Online] ⚠ часть пропусков загружена со старого портала"
+                    + (f" (school.mos.ru: {api.errors['пропуски']})"
+                       if "пропуски" in api.errors else ""))
             if old_students:
                 problems.append(
                     "Часть учеников загружена со старого портала: оценки из "
                     "прежних классов могли учесться не полностью")
+            self.problems = problems
             self.finished.emit(rows)
-            if problems:
+            if problems and self.only_subjects is None:
                 self.incomplete.emit(problems)
 
         except Exception as e:
@@ -852,7 +983,7 @@ class OnlineCheckJournalsThread(QThread):
         # ----- Отметки -----
         marks_group = []
         for m in marks_all:
-            if not isinstance(m, dict):
+            if not isinstance(m, dict) or m.get("deleted_by"):
                 continue
             mg = m.get("group_id")
             if mg not in scope:
@@ -1013,6 +1144,11 @@ class CheckJournalsOnlineTab(QWidget):
 
     log_signal = Signal(str)
 
+    COL_CHECK = 12
+    # что сравнивается, чтобы сказать, изменилась ли строка
+    COMPARED = ("teacher", "marks_count", "min_marks_required", "avg_mark",
+                "kr_count", "kr_marks_count", "abs_n", "abs_b", "transfer")
+
     def __init__(self, parent):
         super().__init__()
         self.main_window = parent
@@ -1025,6 +1161,9 @@ class CheckJournalsOnlineTab(QWidget):
         self.filtered_results = []
         self.curriculum_data = {}
         self._is_loading = False
+        self._context = None          # период и классы показанной проверки
+        self._raw_rows = []           # строки идущей перепроверки
+        self._recheck_keys = set()
         self.check_thread = None
         self.classes_thread = None
         self.last_export_path = None
@@ -1278,6 +1417,45 @@ class CheckJournalsOnlineTab(QWidget):
         self.section_filters.content_layout().addWidget(filters_wrap)
         outer.addWidget(self.section_filters)
 
+        # === Выбор строк для повторной проверки ===
+        select_row = QHBoxLayout()
+        select_row.setSpacing(8)
+        self.select_all_btn = QPushButton("✓  Выбрать всё")
+        self.select_all_btn.clicked.connect(self.select_all)
+        self.deselect_all_btn = QPushButton("✗  Снять всё")
+        self.deselect_all_btn.clicked.connect(self.deselect_all)
+        self.select_visible_btn = QPushButton("✓  Выбрать видимые")
+        self.select_visible_btn.setToolTip(
+            "Отметить строки, которые остались после фильтров")
+        self.select_visible_btn.clicked.connect(self.select_visible)
+        for button in (self.select_all_btn, self.deselect_all_btn,
+                       self.select_visible_btn):
+            button.setEnabled(False)
+            select_row.addWidget(button)
+        select_row.addStretch()
+        self.selected_count_label = QLabel("Выбрано: 0")
+        self.selected_count_label.setStyleSheet(
+            "color: #1d4ed8; background: #eff6ff; border: 1px solid #bfdbfe;"
+            " border-radius: 6px; padding: 5px 10px; font-weight: 700;")
+        select_row.addWidget(self.selected_count_label)
+        self.recheck_btn = QPushButton("🔄  Перепроверить выбранные")
+        self.recheck_btn.setMinimumHeight(30)
+        self.recheck_btn.setEnabled(False)
+        self.recheck_btn.setToolTip(
+            "Заново загрузить отмеченные строки за тот же период")
+        self.recheck_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #7c3aed; color: #ffffff;
+                font-weight: 700; border: none; border-radius: 7px;
+                padding: 4px 14px;
+            }
+            QPushButton:hover { background-color: #6d28d9; }
+            QPushButton:disabled { background-color: #cbd5e1; color: #64748b; }
+        """)
+        self.recheck_btn.clicked.connect(self.recheck_selected)
+        select_row.addWidget(self.recheck_btn)
+        outer.addLayout(select_row)
+
         # === Таблица предпросмотра ===
         self.results_table = QTableWidget()
         self.results_table.setAlternatingRowColors(True)
@@ -1289,13 +1467,16 @@ class CheckJournalsOnlineTab(QWidget):
             QTableWidget.EditTrigger.NoEditTriggers
         )
         self.results_table.horizontalHeader().setStretchLastSection(True)
-        self.results_table.setColumnCount(12)
+        self.results_table.setColumnCount(13)
         self.results_table.setHorizontalHeaderLabels([
             "Класс", "Предмет", "Ученик", "Учитель",
             "Кол-во отметок", "Кол-во отметок для аттестации",
             "Средний балл", "Кол-во КР", "Отметок за КР",
-            "Пропуски (н)", "Пропуски (б)", "Учтены из прежних групп",
+            "Пропуски (н)", "Пропуски (б)", "Учтены из прежних групп", "✓",
         ])
+        # колонка с галочками — последняя по номеру, но показана первой
+        self.results_table.horizontalHeader().moveSection(self.COL_CHECK, 0)
+        self.results_table.itemChanged.connect(self._on_item_changed)
         self.results_table.verticalHeader().setDefaultSectionSize(28)
         outer.addWidget(self.results_table, 1)
 
@@ -1464,6 +1645,12 @@ class CheckJournalsOnlineTab(QWidget):
         self.results_table.setRowCount(0)
         self.all_results = []
         self.filtered_results = []
+        self._context = {
+            "start": start_dt, "end": end_dt, "name": period_name,
+            "year": self.academic_year_id,
+            "classes": {c.get("name", ""): c for c in selected},
+        }
+        self._update_selection_state()
 
         self.append_to_status(f"🚀 Запуск проверки: {len(selected)} классов")
         self.append_to_status(f"📅 Период: {period_name}")
@@ -1499,12 +1686,12 @@ class CheckJournalsOnlineTab(QWidget):
     def _on_row_ready(self, row):
         self.all_results.append(row)
 
-    def _on_check_finished(self, count):
+    def _merge_rows(self, raw_rows):
         # Мерж дублирующихся строк (по подгруппам одного предмета)
         merged = {}
         order = []
 
-        for r in self.all_results:
+        for r in raw_rows:
             key = (r.get("class", ""), r.get("subject", ""),
                    r.get("student", ""))
             if key not in merged:
@@ -1551,7 +1738,7 @@ class CheckJournalsOnlineTab(QWidget):
             agg = merged[key]
             w_sum = agg["_weight_sum"]
             s_sum = agg["_score_sum"]
-            avg = round2(s_sum / w_sum) if w_sum else 0.0
+            avg = average2(s_sum, w_sum) if w_sum else 0.0
             final_rows.append({
                 "class": agg["class"],
                 "subject": agg["subject"],
@@ -1560,6 +1747,7 @@ class CheckJournalsOnlineTab(QWidget):
                 "marks_count": agg["marks_count"],
                 "min_marks_required": agg["min_marks_required"],
                 "avg_mark": avg,
+                "avg_calc": (average_text(s_sum, w_sum) if w_sum else ""),
                 "kr_count": agg["kr_count"],
                 "kr_marks_count": agg["kr_marks_count"],
                 "abs_n": agg["abs_n"],
@@ -1568,20 +1756,186 @@ class CheckJournalsOnlineTab(QWidget):
                 "transfer": agg["transfer"],
             })
 
-        self.all_results = final_rows
+        return final_rows
 
+    def _finish_loading(self):
         self._is_loading = False
-        self.check_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self.progress_bar.setVisible(False)
         self._update_check_button()
+        self.export_btn.setEnabled(bool(self.all_results))
 
-        if self.all_results:
-            self.export_btn.setEnabled(True)
+    def _on_check_finished(self, count):
+        self.all_results = self._merge_rows(self.all_results)
+        for number, row in enumerate(self.all_results):
+            row["_id"], row["selected"] = number, False
+
+        self._finish_loading()
         self.apply_filter()
         self.append_to_status(
             f"✅ Проверка завершена. Строк: {len(self.all_results)}"
         )
+
+    # ================================================================
+    # Повторная проверка отмеченных строк
+    # ================================================================
+    @staticmethod
+    def _row_key(row):
+        return (row.get("class", ""), row.get("subject", ""),
+                row.get("student", ""))
+
+    def recheck_selected(self):
+        if self._is_loading or not self.auth or not self._context:
+            return
+        selected = [r for r in self.all_results if r.get("selected")]
+        if not selected:
+            QMessageBox.warning(self, "Ошибка", "Не выбрано ни одной строки.")
+            return
+        context = self._context
+        if str(context["year"]) != str(self.academic_year_id):
+            QMessageBox.warning(
+                self, "Ошибка",
+                "Учебный год изменён. Запустите проверку классов заново.")
+            return
+        settings = load_project_settings()
+        cur_path = settings.get("curriculum_file", "")
+        if cur_path:
+            self.curriculum_data = load_curriculum_from_file(cur_path)
+
+        subjects = defaultdict(set)
+        for row in selected:
+            subjects[row["class"]].add(str(row["subject"]).strip())
+        classes = [info for name, info in context["classes"].items()
+                   if name in subjects]
+        self._recheck_keys = {self._row_key(r) for r in selected}
+        self._raw_rows = []
+
+        self._is_loading = True
+        self.check_btn.setEnabled(False)
+        self.export_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self._update_selection_state()
+        self.append_to_status(
+            f"🔄 Перепроверка строк: {len(selected)}, классов: "
+            f"{len(classes)}, период: {context['name']}")
+
+        self.check_thread = OnlineCheckJournalsThread(
+            self.auth, classes, context["start"], context["end"],
+            self.curriculum_data, context["year"],
+            only_subjects=dict(subjects),
+        )
+        self.check_thread.progress.connect(self._on_progress)
+        self.check_thread.row_ready.connect(self._on_recheck_row)
+        self.check_thread.finished.connect(self._on_recheck_finished)
+        self.check_thread.error.connect(
+            lambda e: QMessageBox.critical(self, "Ошибка", e)
+        )
+        self.check_thread.log.connect(self.append_to_status)
+        self.check_thread.start()
+
+    def _on_recheck_row(self, row):
+        self._raw_rows.append(row)
+
+    def _on_recheck_finished(self, count):
+        thread = self.check_thread
+        fresh = {self._row_key(r): r
+                 for r in self._merge_rows(self._raw_rows)
+                 if r["class"] in thread.completed}
+        updated = changed = 0
+        kept = []                       # строки, оставшиеся прежними
+        for row in self.all_results:
+            key = self._row_key(row)
+            if key not in self._recheck_keys:
+                continue
+            new = fresh.get(key)
+            if new is None:
+                kept.append(", ".join(key))
+                continue
+            if any(row.get(f) != new.get(f) for f in self.COMPARED):
+                changed += 1
+            row.update(new)             # номер и галочка сохраняются
+            updated += 1
+        self._raw_rows = []
+
+        self._finish_loading()
+        scroll = self.results_table.verticalScrollBar()
+        position = scroll.value()
+        self.apply_filter()
+        scroll.setValue(position)
+        summary = (f"🔄 Перепроверено строк: {updated} из "
+                   f"{len(self._recheck_keys)}, изменились: {changed}")
+        self.append_to_status(summary)
+        if kept:
+            lines = list(thread.problems[:10])
+            lines.append(f"Остались прежними ({len(kept)}):")
+            lines += kept[:10]
+            if len(kept) > 10:
+                lines.append(f"… и ещё {len(kept) - 10}")
+            QMessageBox.warning(self, "Перепроверка с замечаниями",
+                                "\n".join(lines))
+        elif thread.problems:
+            self._show_incomplete(thread.problems)
+
+    # ================================================================
+    # Выбор строк
+    # ================================================================
+    def select_all(self):
+        self._set_selected(self.all_results, True)
+
+    def deselect_all(self):
+        self._set_selected(self.all_results, False)
+
+    def select_visible(self):
+        self._set_selected(self.filtered_results, True)
+
+    def _set_selected(self, rows, value):
+        for row in rows:
+            row["selected"] = value
+        by_id = {r.get("_id"): r for r in self.all_results}
+        table = self.results_table
+        # список ячеек заранее: при сортировке по галочкам строки переезжают
+        items = [table.item(i, self.COL_CHECK)
+                 for i in range(table.rowCount())]
+        table.blockSignals(True)
+        for item in items:
+            row = by_id.get(item.data(Qt.ItemDataRole.UserRole))
+            if row is not None:
+                item.setCheckState(self._check_state(row))
+        table.blockSignals(False)
+        self._update_selection_state()
+
+    @staticmethod
+    def _check_state(row):
+        return (Qt.CheckState.Checked if row.get("selected")
+                else Qt.CheckState.Unchecked)
+
+    def _on_item_changed(self, item):
+        if item.column() != self.COL_CHECK:
+            return
+        number = item.data(Qt.ItemDataRole.UserRole)
+        for row in self.all_results:
+            if number is not None and row.get("_id") == number:
+                row["selected"] = item.checkState() == Qt.CheckState.Checked
+                break
+        self._update_selection_state()
+
+    def _update_selection_state(self):
+        selected = [r for r in self.all_results if r.get("selected")]
+        visible = {r.get("_id") for r in self.filtered_results}
+        hidden = sum(1 for r in selected if r.get("_id") not in visible)
+        text = f"Выбрано: {len(selected)}"
+        if hidden:
+            text += f" (скрыто фильтрами: {hidden})"
+        self.selected_count_label.setText(text)
+        ready = bool(self.all_results) and not self._is_loading
+        for button in (self.select_all_btn, self.deselect_all_btn,
+                       self.select_visible_btn):
+            button.setEnabled(ready)
+        self.recheck_btn.setEnabled(
+            ready and bool(selected) and self.auth is not None)
 
     def stop_check(self):
         if self.check_thread and self.check_thread.isRunning():
@@ -1593,7 +1947,9 @@ class CheckJournalsOnlineTab(QWidget):
     # ================================================================
     def apply_filter(self):
         if not self.all_results:
+            self.filtered_results = []
             self._update_table([])
+            self._update_selection_state()
             return
 
         cls_f = self.filter_class.text().lower().strip()
@@ -1621,6 +1977,7 @@ class CheckJournalsOnlineTab(QWidget):
 
         self.filtered_results = result
         self._update_table(result)
+        self._update_selection_state()
         self.append_to_status(
             f"Показано: {len(result)} из {len(self.all_results)}"
         )
@@ -1655,6 +2012,7 @@ class CheckJournalsOnlineTab(QWidget):
     # Таблица
     # ================================================================
     def _update_table(self, rows):
+        self.results_table.blockSignals(True)
         self.results_table.setSortingEnabled(False)
         self.results_table.setUpdatesEnabled(False)
         self.results_table.setRowCount(len(rows))
@@ -1690,6 +2048,16 @@ class CheckJournalsOnlineTab(QWidget):
                     item.setToolTip(v)
                 self.results_table.setItem(i, j, item)
 
+            check = QTableWidgetItem("")
+            if "_id" in r:      # во время проверки строки ещё не выбираются
+                check.setFlags(Qt.ItemFlag.ItemIsUserCheckable
+                               | Qt.ItemFlag.ItemIsEnabled
+                               | Qt.ItemFlag.ItemIsSelectable)
+                # номер строки переезжает вместе с ней при сортировке
+                check.setData(Qt.ItemDataRole.UserRole, r["_id"])
+                check.setCheckState(self._check_state(r))
+            self.results_table.setItem(i, self.COL_CHECK, check)
+
             if min_marks > 0:
                 cell = self.results_table.item(i, 4)
                 if marks_count < min_marks:
@@ -1700,6 +2068,8 @@ class CheckJournalsOnlineTab(QWidget):
                     cell.setBackground(green_bg)
 
             avg_cell = self.results_table.item(i, 6)
+            if r.get("avg_calc"):
+                avg_cell.setToolTip(r["avg_calc"])
             if avg and avg < current_rules().period[0]:
                 avg_cell.setBackground(red_bg)
             elif avg and avg < 3.5:
@@ -1721,6 +2091,8 @@ class CheckJournalsOnlineTab(QWidget):
         self.results_table.setColumnWidth(9, 110)
         self.results_table.setColumnWidth(10, 110)
         self.results_table.setColumnWidth(11, 340)
+        self.results_table.setColumnWidth(self.COL_CHECK, 36)
+        self.results_table.blockSignals(False)
 
     # ================================================================
     # Экспорт

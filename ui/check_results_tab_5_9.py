@@ -9,7 +9,8 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 import building_map
-from grade_rules import current_rules
+import final_results
+from grade_rules import average2, current_rules
 from building_bar import BuildingBar
 
 
@@ -639,7 +640,7 @@ class CheckResultsTab5_9(QWidget):
             except Exception:
                 continue
         if marks:
-            return round(sum(marks) / len(marks), 2)
+            return average2(sum(marks), len(marks))
         return None
 
     def _parse_mark_cell(self, cell_value):
@@ -673,12 +674,19 @@ class CheckResultsTab5_9(QWidget):
     def _get_expected_year_mark(self, avg_float):
         return current_rules().year_mark(avg_float)
 
+    def _pass_fail_wrong(self, mark, avg):
+        """«Зачёт»/«Незачёт» не соответствует среднему баллу."""
+        if mark not in final_results.PASS_FAIL or avg in (None, '-'):
+            return False
+        return mark != final_results.pass_fail_expected(
+            float(avg), current_rules())
+
     def _safe_to_int_mark(self, val):
         if val is None:
             return None
         if isinstance(val, str):
             val_clean = val.strip()
-            if val_clean in ['А/З', 'НПА']:
+            if val_clean in ['А/З', 'НПА', *final_results.PASS_FAIL]:
                 return val_clean
             if val_clean == '' or val_clean == '-':
                 return None
@@ -715,6 +723,14 @@ class CheckResultsTab5_9(QWidget):
         if missing_period:
             status_text = '⚠️ НЕТ ДАННЫХ'
             status_type = 'missing_data'
+            calculated = calculated_mark = '-'
+        elif any(v in final_results.PASS_FAIL for v in (t1, t2, t3)):
+            # зачётный предмет: сверяются периоды, годовая не вычисляется
+            wrong = any(
+                self._pass_fail_wrong(mark, avg) for mark, avg in
+                ((t1, t1_avg), (t2, t2_avg), (t3, t3_avg)))
+            status_text = '❌ НЕ СОВПАДАЕТ' if wrong else '✅ СОВПАДАЕТ'
+            status_type = 'mismatch' if wrong else 'match'
             calculated = calculated_mark = '-'
         elif missing_gpa:
             status_text = '⚠️ НЕТ ГПА'
@@ -850,6 +866,9 @@ class CheckResultsTab5_9(QWidget):
                 if (mark_cell.value and mark_cell.value != '-' and
                         avg_cell.value and avg_cell.value != '-'):
                     try:
+                        if self._pass_fail_wrong(
+                                str(mark_cell.value).strip(), avg_cell.value):
+                            mark_cell.fill = red_fill
                         mark = int(str(mark_cell.value).strip())
                         avg = float(str(avg_cell.value))
                         expected = self._get_expected_period_mark(avg)
@@ -1024,6 +1043,8 @@ class CheckResultsTab5_9(QWidget):
         avg_val = result.get(avg_key, '-')
         if mark_val != '-' and avg_val != '-':
             try:
+                if self._pass_fail_wrong(str(mark_val).strip(), avg_val):
+                    item.setBackground(red_bg)
                 mark = int(str(mark_val).strip())
                 avg_float = float(str(avg_val))
                 expected = self._get_expected_period_mark(avg_float)

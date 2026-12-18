@@ -23,9 +23,13 @@ from ui.check_results_tab_5_9_online import CheckResultsTab5_9Online
 from ui.check_journals_online_tab import CheckJournalsOnlineTab
 from ui.missing_tab import MissingTab
 from ui.missing_class_tab import MissingClassTab
+from ui.illness_report_tab import IllnessReportTab
+from ui.journal_check_tab import JournalCheckTab
 from ui.settings_tab import SettingsTab
 from ui.ktp_check_tab import KTPCheckTab
 from ui.ktp_check_tab_main import KTPMainCheckTab
+from ui.certificates_tab import CertificatesTab
+from ui.trip_order_tab import TripOrderTab
 
 
 MENU_FULL_W = 200          # ширина меню с подписями
@@ -163,8 +167,12 @@ class MainWindow(QMainWindow):
         self.check_results_tab_5_9_online = CheckResultsTab5_9Online(self)
         self.missing_tab = MissingTab(self)
         self.missing_class_tab = MissingClassTab(self)
+        self.illness_report_tab = IllnessReportTab(self)
+        self.journal_check_tab = JournalCheckTab(self)
         self.ktp_main_check_tab = KTPMainCheckTab(self)
         self.ktp_check_tab = KTPCheckTab(self)
+        self.certificates_tab = CertificatesTab(self)
+        self.trip_order_tab = TripOrderTab(self)
 
         # Подписи сделаны короче: «Online» → «онлайн», убраны лишние слова
         self._all_tabs = [
@@ -177,10 +185,14 @@ class MainWindow(QMainWindow):
              self.check_results_tab_5_9_online, "ejd"),
             ("🎯  Итоги 10-11",
              self.check_results_tab_10_11, "ejd"),
+            ("✅  Проверка ЭЖД", self.journal_check_tab, "ejd"),
             ("🔍  КТП (ОЧ+ФЧ)", self.ktp_main_check_tab, "ejd"),
             ("🔍  КТП (ВД)", self.ktp_check_tab, "ejd"),
             ("📊  Пропуски: ученики", self.missing_tab, "ejd"),
             ("📊  Пропуски: классы", self.missing_class_tab, "ejd"),
+            ("🤒  Отчёт по болезням", self.illness_report_tab, "ejd"),
+            ("📄  Справки", self.certificates_tab, "ejd"),
+            ("🚌  Приказы на выезд", self.trip_order_tab, "ejd"),
             ("📨  Уведомления", self.notify_tab, "ejd"),
             ("⚙️  Настройки", self.settings_tab, "ejd"),
         ]
@@ -195,8 +207,12 @@ class MainWindow(QMainWindow):
             self.check_results_tab_10_11,
             self.missing_tab,
             self.missing_class_tab,
+            self.illness_report_tab,
+            self.journal_check_tab,
             self.ktp_main_check_tab,
             self.ktp_check_tab,
+            self.certificates_tab,
+            self.trip_order_tab,
         ]
         for tab in tabs_with_auth:
             if hasattr(tab, 'on_auth_updated'):
@@ -217,6 +233,15 @@ class MainWindow(QMainWindow):
         self._ui_ready = True
         self._menu_compact = self.width() < AUTO_COMPACT_BELOW
         self._build_tabs_for_mode("ejd")
+
+        # Автопроверка обновлений (после показа окна, без блокировки UI)
+        try:
+            import updater
+            updater.cleanup()
+            QTimer.singleShot(
+                3000, self.settings_tab.update_group.run_startup_check)
+        except Exception as error:
+            print(f"Автопроверка обновлений не запущена: {error}")
 
     # ------------------------------------------------------------------
     # Меню
@@ -293,6 +318,11 @@ class MainWindow(QMainWindow):
             self._wrappers[widget] = wrapper
         return wrapper
 
+    def HIDDEN_TABS(self):
+        return (self.check_tab,
+                self.check_results_tab_5_9,
+                self.check_results_tab_10_11)
+
     def _build_tabs_for_mode(self, mode: str):
         self.menu_list.blockSignals(True)
         self.menu_list.clear()
@@ -304,7 +334,11 @@ class MainWindow(QMainWindow):
         self.tab_widgets = []
         self._menu_titles = []
 
-        selected = list(self._all_tabs)
+        # Вкладки, работающие только со скачанными журналами, скрыты
+        # из меню; код вкладок сохранён. Чтобы вернуть вкладку, уберите
+        # её из HIDDEN_TABS.
+        selected = [t for t in self._all_tabs
+                    if t[1] not in self.HIDDEN_TABS()]
 
         for title, widget, _tag in selected:
             self.menu_list.addItem(title)

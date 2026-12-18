@@ -679,7 +679,8 @@ class KTPCheckTab(QWidget):
             self.progress_bar.setFormat(
                 f"Проверка {current}/{total}: {name[:40]} ({percent}%)"
             )
-            QApplication.processEvents()
+            # processEvents здесь нельзя: при быстрых ответах сигналы
+            # копятся, и вызов вложенно обрабатывает их же (переполнение стека)
 
     def on_row_checked(self, group):
         for g in self.all_groups:

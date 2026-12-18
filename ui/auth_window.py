@@ -12,6 +12,7 @@
 
 import json
 import pickle
+import auth_common
 import shutil
 import threading
 import time
@@ -242,7 +243,7 @@ class TokenLoginWorker(QThread):
             self._log(
                 f"[i] Проверка токена: {len(self.auth_token)} символов."
             )
-            self._log("[i] Запрашиваю список школ ЭЖД...")
+            self._log("[i] Проверяю токен на новом портале school.mos.ru...")
 
             session = requests.Session()
             session.headers.update(
@@ -275,40 +276,19 @@ class TokenLoginWorker(QThread):
                     domain="dnevnik.mos.ru",
                 )
 
-            try:
-                response = session.get(
-                    "https://dnevnik.mos.ru/core/api/schools",
-                    timeout=15,
-                )
-            except Exception as error:
-                self.finished_err.emit(f"Ошибка сети: {error}")
-                return
-
-            self._log(f"[i] Ответ сервера: HTTP {response.status_code}")
-
-            if response.status_code != 200:
+            ok, why = auth_common.check_new_portal(session, "14", timeout=15)
+            self._log(f"[i] Новый портал school.mos.ru: {why}")
+            if not ok:
                 self.finished_err.emit(
-                    f"Сервер вернул HTTP {response.status_code}: "
-                    f"{response.text[:200]}"
+                    f"Новый портал не принял токен ({why}). Скопируйте "
+                    "свежий auth_token из открытого журнала на school.mos.ru."
                 )
                 return
 
-            try:
-                data = response.json()
-            except Exception:
-                self.finished_err.emit("Сервер вернул ответ не в формате JSON.")
-                return
-
-            if not data:
-                self.finished_err.emit("Сервер вернул пустой список школ.")
-                return
-
-            school_name = data[0].get("name", "?")
-            school_id = str(
-                data[0].get("id", "")
-                or self.school_id
-                or ""
-            )
+            # название школы со старого портала — не обязательно
+            old_id, old_name = auth_common.school_from_old_portal(session)
+            school_name = old_name or "школа не определена"
+            school_id = str(old_id or self.school_id or "")
 
             self._log(f"[+] Токен принят. Школа: {school_name}")
 

@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-Вкладка «🎯 Итоги онлайн» (5–11 классы).
+Вкладка «🎯 Итоги онлайн» (2–11 классы).
 
 Классы выбираются так же, как в проверке журналов: по отдельности, всей
 параллелью или корпусом. По каждому ученику и предмету показываются средние
@@ -8,6 +8,7 @@
 среднему баллу по положению (границы — на вкладке «Настройки»), выделяется
 красным. Невыставленная отметка — прочерк на светло-красном фоне.
 Расчёты — в final_results.py и grade_rules.py, запросы — в school_api.py.
+Отмеченные галочками строки можно проверить повторно.
 """
 import os
 from datetime import datetime
@@ -238,6 +239,7 @@ class OnlineResultsThread(QThread):
         self.auth = auth
         self.classes = classes
         self.academic_year_id = academic_year_id
+        self.unknown_by_class = {}   # класс -> неопознанные ID периодов
         self._is_running = True
 
     def stop(self):
@@ -271,6 +273,7 @@ class OnlineResultsThread(QThread):
                 for note in data["notes"]:
                     self.log.emit(f"[Итоги] {name}: {note}")
                 unknown = sorted(data["unknown"], key=str)
+                self.unknown_by_class[name] = set(unknown)
                 if unknown:
                     problems.append(
                         f"{name}: не удалось определить периоды аттестации "
@@ -295,7 +298,7 @@ class OnlineResultsThread(QThread):
 # Вкладка
 # ============================================================
 class CheckResultsTab5_9Online(QWidget):
-    """Проверка итоговых отметок 5–11 классов по данным ЭЖД."""
+    """Проверка итоговых отметок 2–11 классов по данным ЭЖД."""
 
     def __init__(self, parent):
         super().__init__()
@@ -311,6 +314,11 @@ class CheckResultsTab5_9Online(QWidget):
         self.check_thread = None
         self._is_loading = False
         self._discard = False
+        self._rechecking = False
+        self._classes = {}               # классы показанной проверки
+        self._unknown = {}               # их неопознанные периоды
+        self._fresh_rows = []            # ответ повторной проверки
+        self._recheck_keys = set()
         self._filter_timer = QTimer(self)
         self._filter_timer.setSingleShot(True)
         self._filter_timer.setInterval(250)
@@ -325,7 +333,7 @@ class CheckResultsTab5_9Online(QWidget):
         outer.setSpacing(6)
         outer.setContentsMargins(10, 8, 10, 8)
 
-        title = QLabel("🎯  Проверка итогов Online (5-11)")
+        title = QLabel("🎯  Проверка итогов Online (2-11)")
         title.setStyleSheet(
             "font-size: 13pt; font-weight: 700; color: #0f172a;"
             "padding: 2px 0 4px 0;")
@@ -341,7 +349,7 @@ class CheckResultsTab5_9Online(QWidget):
 
         # === Секция 1: классы ===
         self.section_classes = CollapsibleSection(
-            "🎓  Параллели и классы (5-11)", expanded=True,
+            "🎓  Параллели и классы (2-11)", expanded=True,
             accent_color="#7c3aed", accent_border="#c4b5fd",
             accent_bg="#f5f3ff", accent_hover="#ede9fe")
         layout = self.section_classes.content_layout()
@@ -431,6 +439,36 @@ class CheckResultsTab5_9Online(QWidget):
         self.section_filters.content_layout().addWidget(wrap)
         outer.addWidget(self.section_filters)
 
+        # === Выбор строк для повторной проверки ===
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        self.select_all_btn = QPushButton("✓  Выбрать всё")
+        self.select_all_btn.clicked.connect(self.select_all)
+        self.deselect_all_btn = QPushButton("✗  Снять всё")
+        self.deselect_all_btn.clicked.connect(self.deselect_all)
+        self.select_visible_btn = QPushButton("✓  Выбрать видимые")
+        self.select_visible_btn.setToolTip(
+            "Отметить строки, которые остались после фильтров")
+        self.select_visible_btn.clicked.connect(self.select_visible)
+        for button in (self.select_all_btn, self.deselect_all_btn,
+                       self.select_visible_btn):
+            button.setEnabled(False)
+            row.addWidget(button)
+        row.addStretch()
+        self.selected_count_label = QLabel("Выбрано: 0")
+        self.selected_count_label.setStyleSheet(
+            "color: #1d4ed8; background: #eff6ff; border: 1px solid #bfdbfe;"
+            " border-radius: 6px; padding: 5px 10px; font-weight: 700;")
+        row.addWidget(self.selected_count_label)
+        self.recheck_btn = QPushButton("🔄  Перепроверить выбранные")
+        self.recheck_btn.setMinimumHeight(30)
+        self.recheck_btn.setEnabled(False)
+        self.recheck_btn.setToolTip("Заново загрузить отмеченные строки")
+        self.recheck_btn.setStyleSheet(_button_style("#7c3aed", "#6d28d9"))
+        self.recheck_btn.clicked.connect(self.recheck_selected)
+        row.addWidget(self.recheck_btn)
+        outer.addLayout(row)
+
         # === Таблица ===
         self.results_table = QTableWidget()
         self.results_table.setAlternatingRowColors(True)
@@ -441,6 +479,7 @@ class CheckResultsTab5_9Online(QWidget):
         self.results_table.horizontalHeader().setStretchLastSection(True)
         self.results_table.verticalHeader().setDefaultSectionSize(28)
         self.results_table.setMinimumHeight(320)
+        self.results_table.itemChanged.connect(self._on_item_changed)
         outer.addWidget(self.results_table, 1)
 
         self.status_label = QLabel("Готов к работе")
@@ -457,10 +496,13 @@ class CheckResultsTab5_9Online(QWidget):
 
     def _show_rules(self):
         rules = current_rules()
+        threshold = f"{rules.period[0]:.2f}".replace(".", ",")
         self.rules_label.setText(
             f"📏 За период: {rules.describe(rules.period)}.\n"
             f"Годовая: {rules.describe(rules.year)}. "
             "Изменить границы можно в «Настройках».\n"
+            f"Физкультура в 5–7 классах: «{final_results.PASS}» при среднем "
+            f"от {threshold}, ниже — «{final_results.FAIL}».\n"
             "Красный — отметка не соответствует баллу; «—» на светло-красном — "
             f"не выставлена (за {final_results.DUE_DAYS} дней до конца "
             "периода и позже).")
@@ -513,14 +555,14 @@ class CheckResultsTab5_9Online(QWidget):
     def on_classes_loaded(self, classes):
         self.load_classes_btn.setEnabled(True)
         self.load_classes_btn.setText("📋  Загрузить классы")
-        classes = [c for c in classes if 5 <= c.get("level", 0) <= 11]
+        classes = [c for c in classes if 2 <= c.get("level", 0) <= 11]
         if not classes:
             if not self._load_failed:    # об ошибке уже сообщили
                 QMessageBox.warning(self, "Ошибка", "Список классов пуст.")
             return
         self.class_picker.set_classes(classes)
         self._update_buttons()
-        self.append_to_status(f"✅ Загружено классов 5-11: {len(classes)}")
+        self.append_to_status(f"✅ Загружено классов 2-11: {len(classes)}")
         print("🏫 " + buildings_summary(classes))
 
     def on_load_error(self, text):
@@ -546,8 +588,11 @@ class CheckResultsTab5_9Online(QWidget):
                                 "Выберите хотя бы один класс.")
             return
         self._is_loading = True
+        self._rechecking = False
         self._discard = False
         self._old_portal = ""
+        self._classes = {c.get("name", ""): c for c in classes}
+        self._unknown = {}
         self.all_results = []
         self.apply_filter()
         self.check_btn.setEnabled(False)
@@ -595,6 +640,7 @@ class CheckResultsTab5_9Online(QWidget):
             self.all_results = []
             self.apply_filter()
             return
+        self._unknown = dict(self.check_thread.unknown_by_class)
         self._evaluate_all()
         self.apply_filter()
         if self._old_portal:
@@ -613,6 +659,186 @@ class CheckResultsTab5_9Online(QWidget):
             QMessageBox.information(
                 self, "Нет данных",
                 "У выбранных классов не найдено ни отметок, ни итогов.")
+
+    # ================================================================
+    # Повторная проверка отмеченных строк
+    # ================================================================
+    @staticmethod
+    def _row_key(row):
+        return (row["class"], row["subject"], row["student_id"])
+
+    @staticmethod
+    def _row_data(row):
+        """То, что пришло с портала, — чтобы заметить изменения."""
+        return (row["teacher"], row["gpa"], row["year"],
+                row.get("transfer"),
+                {key: (p["avg"], p["count"], p["mark"])
+                 for key, p in row["periods"].items()})
+
+    def recheck_selected(self):
+        if self._is_loading or not self.auth:
+            return
+        selected = [r for r in self.all_results if r.get("selected")]
+        if not selected:
+            QMessageBox.warning(self, "Ошибка", "Не выбрано ни одной строки.")
+            return
+        names = {r["class"] for r in selected}
+        classes = [info for name, info in self._classes.items()
+                   if name in names]
+        self._recheck_keys = {self._row_key(r) for r in selected}
+        self._fresh_rows = []
+        self._is_loading = self._rechecking = True
+        self._discard = False
+        self._old_portal = ""
+        self.check_btn.setEnabled(False)
+        self.load_classes_btn.setEnabled(False)
+        self.export_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setRange(0, len(classes))
+        self.progress_bar.setValue(0)
+        self._update_selection_state()
+        self.append_to_status(
+            f"🔄 Перепроверка строк: {len(selected)}, "
+            f"классов: {len(classes)}")
+
+        self.check_thread = OnlineResultsThread(
+            self.auth, classes, self.academic_year_id)
+        self.check_thread.progress.connect(self._on_progress)
+        self.check_thread.rows_ready.connect(self._on_recheck_rows)
+        self.check_thread.log.connect(self.append_to_status)
+        self.check_thread.old_portal.connect(self._on_old_portal)
+        self.check_thread.done.connect(self._on_recheck_done)
+        self.check_thread.start()
+
+    def _on_recheck_rows(self, rows):
+        self._fresh_rows.extend(rows)
+
+    def _on_recheck_done(self, problems):
+        self._is_loading = self._rechecking = False
+        self.progress_bar.setVisible(False)
+        self.stop_btn.setEnabled(False)
+        self.load_classes_btn.setEnabled(bool(self.auth))
+        self._update_buttons()
+        fresh_rows, self._fresh_rows = self._fresh_rows, []
+        if self._discard:                   # сменили учебный год
+            self._discard = False
+            self.all_results = []
+            self.apply_filter()
+            return
+
+        # если период перестал определяться, его отметки пропали бы из строк
+        blocked = {
+            name for name, unknown
+            in self.check_thread.unknown_by_class.items()
+            if unknown - self._unknown.get(name, set())}
+        fresh = {self._row_key(r): r for r in fresh_rows
+                 if r["class"] not in blocked}
+        updated = changed = 0
+        kept = []                           # строки, оставшиеся прежними
+        for row in self.all_results:
+            key = self._row_key(row)
+            if key not in self._recheck_keys:
+                continue
+            new = fresh.get(key)
+            if new is None:
+                kept.append(
+                    f"{row['class']}, {row['subject']}, {row['student']}")
+                continue
+            if new["teacher"] == "Не указан":   # имя не загрузилось
+                new["teacher"] = row["teacher"]
+            if self._row_data(row) != self._row_data(new):
+                changed += 1
+            selected = row.get("selected")
+            row.clear()                     # тот же объект — в нём и галочка
+            row.update(new, selected=selected)
+            updated += 1
+
+        self._evaluate_all()      # правила могли поменяться во время загрузки
+        scroll = self.results_table.verticalScrollBar()
+        position = scroll.value()
+        self.apply_filter()
+        scroll.setValue(position)
+        summary = (f"🔄 Перепроверено строк: {updated} из "
+                   f"{len(self._recheck_keys)}, изменились: {changed}")
+        self.append_to_status(summary)
+
+        old = ("school.mos.ru не ответил на часть запросов, поэтому "
+               f"{self._old_portal}." if self._old_portal else "")
+        if kept:
+            lines = problems[:10]
+            if blocked:
+                lines.append(
+                    "Строки этих классов не обновлены из-за периодов: "
+                    + ", ".join(sorted(blocked)))
+            lines.append(f"Остались прежними ({len(kept)}):")
+            lines += kept[:10]
+            if len(kept) > 10:
+                lines.append(f"… и ещё {len(kept) - 10}")
+            if old:
+                lines.append(old)
+            QMessageBox.warning(self, "Перепроверка с замечаниями",
+                                "\n".join(lines))
+        elif old:
+            QMessageBox.information(self, "Новый портал отдал не всё", old)
+
+    # ================================================================
+    # Выбор строк
+    # ================================================================
+    def select_all(self):
+        self._set_selected(self.all_results, True)
+
+    def deselect_all(self):
+        self._set_selected(self.all_results, False)
+
+    def select_visible(self):
+        if self._filter_timer.isActive():   # фильтр ещё не применился
+            self._filter_timer.stop()
+            self.apply_filter()
+        self._set_selected(self.shown_results, True)
+
+    def _set_selected(self, rows, value):
+        for row in rows:
+            row["selected"] = value
+        table = self.results_table
+        # список ячеек заранее: при сортировке по галочкам строки переезжают
+        items = [table.item(i, 0) for i in range(table.rowCount())]
+        table.blockSignals(True)
+        for item in items:
+            row = self.shown_results[item.data(Qt.ItemDataRole.UserRole)]
+            item.setCheckState(self._check_state(row))
+        table.blockSignals(False)
+        self._update_selection_state()
+
+    @staticmethod
+    def _check_state(row):
+        return (Qt.CheckState.Checked if row.get("selected")
+                else Qt.CheckState.Unchecked)
+
+    def _on_item_changed(self, item):
+        if item.column() != 0:
+            return
+        number = item.data(Qt.ItemDataRole.UserRole)
+        if number is None or not 0 <= number < len(self.shown_results):
+            return
+        self.shown_results[number]["selected"] = (
+            item.checkState() == Qt.CheckState.Checked)
+        self._update_selection_state()
+
+    def _update_selection_state(self):
+        selected = [r for r in self.all_results if r.get("selected")]
+        shown = {id(r) for r in self.shown_results}
+        hidden = sum(1 for r in selected if id(r) not in shown)
+        text = f"Выбрано: {len(selected)}"
+        if hidden:
+            text += f" (скрыто фильтрами: {hidden})"
+        self.selected_count_label.setText(text)
+        ready = bool(self.all_results) and not self._is_loading
+        for button in (self.select_all_btn, self.deselect_all_btn,
+                       self.select_visible_btn):
+            button.setEnabled(ready)
+        self.recheck_btn.setEnabled(
+            ready and bool(selected) and self.auth is not None)
 
     def _evaluate_all(self):
         rules = current_rules()
@@ -655,12 +881,13 @@ class CheckResultsTab5_9Online(QWidget):
         return result
 
     def apply_filter(self):
-        if self._is_loading and self.all_results:
+        if self._is_loading and not self._rechecking and self.all_results:
             return                       # строки ещё не оценены
         self.shown_results = self._filtered()
         self._fill_table(self.shown_results)
         self.export_btn.setEnabled(
             bool(self.shown_results) and not self._is_loading)
+        self._update_selection_state()
         if self.all_results:
             bad = sum(r["status_type"] == "mismatch"
                       for r in self.shown_results)
@@ -677,6 +904,7 @@ class CheckResultsTab5_9Online(QWidget):
         if 0 <= section < len(self._titles):
             sorted_title = self._titles[section]
             order = header.sortIndicatorOrder()
+        table.blockSignals(True)
         table.setUpdatesEnabled(False)
         table.setSortingEnabled(False)
         try:
@@ -685,19 +913,25 @@ class CheckResultsTab5_9Online(QWidget):
                 table.setColumnCount(0)
                 return
             columns = table_columns(rows)
-            self._titles = [c[0] for c in columns]
-            table.setColumnCount(len(columns))
+            self._titles = ["✓"] + [c[0] for c in columns]
+            table.setColumnCount(len(self._titles))
             table.setHorizontalHeaderLabels(self._titles)
             header.setSortIndicator(
                 self._titles.index(sorted_title)
                 if sorted_title in self._titles else -1, order)
             table.setRowCount(len(rows))
             for i, row in enumerate(rows):
-                for col, (_, kind, key) in enumerate(columns):
+                check = SortItem("", 0)
+                check.setFlags(Qt.ItemFlag.ItemIsUserCheckable
+                               | Qt.ItemFlag.ItemIsEnabled
+                               | Qt.ItemFlag.ItemIsSelectable)
+                # номер строки в shown_results переезжает вместе с ячейкой
+                check.setData(Qt.ItemDataRole.UserRole, i)
+                check.setCheckState(self._check_state(row))
+                table.setItem(i, 0, check)
+                for col, (_, kind, key) in enumerate(columns, start=1):
                     text, sort_key, color, tip = cell_info(row, kind, key)
                     item = SortItem(text, sort_key)
-                    if col == 0:         # номер строки в shown_results
-                        item.setData(Qt.ItemDataRole.UserRole, i)
                     if color:
                         item.setBackground(QColor(f"#{color}"))
                     if kind == "status":
@@ -707,7 +941,8 @@ class CheckResultsTab5_9Online(QWidget):
                         item.setToolTip(tip)
                     table.setItem(i, col, item)
             table.resizeColumnsToContents()
-            for col, (_, kind, _) in enumerate(columns):
+            table.setColumnWidth(0, 36)
+            for col, (_, kind, _) in enumerate(columns, start=1):
                 width = {"student": 230, "subject": 190,
                          "teacher": 210}.get(kind)
                 if width:
@@ -715,6 +950,7 @@ class CheckResultsTab5_9Online(QWidget):
         finally:
             table.setSortingEnabled(True)
             table.setUpdatesEnabled(True)
+            table.blockSignals(False)
 
     def _rows_in_table_order(self):
         """Показанные строки в том порядке, в котором они отсортированы."""

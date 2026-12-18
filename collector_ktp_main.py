@@ -14,9 +14,11 @@
   2) если в расписании названий нет — смотрим календарный план группы
      (/jersey/api/lesson_plans: модули → темы → уроки).
 """
-from datetime import datetime
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, datetime
 
 from group_info import attach_teachers
+from school_api import SchoolApi
 
 
 class KTPMainCollector:
@@ -38,6 +40,14 @@ class KTPMainCollector:
         self.ktp_cache = {}   # {key: (has_ktp, lessons_with_names, total)}
         self.log_callback = None
         self._diag_done = False
+        self._school = None
+        self.old_portal = set()     # что пришлось взять со старого портала
+
+    @property
+    def school(self):
+        if self._school is None:
+            self._school = SchoolApi(self.auth)
+        return self._school
 
     def _log(self, text):
         if self.log_callback:
@@ -109,18 +119,42 @@ class KTPMainCollector:
         return False
 
     def _groups_by_level(self):
+        """Группы по параллелям: school.mos.ru, а для параллели, которую он
+        не отдал, — старый портал (только для неё)."""
+        units = self.school.class_units()
+        by_level = {}
+        for unit in units or []:
+            level = unit.get("class_level_id")
+            if isinstance(level, int) and 1 <= level <= 11:
+                by_level.setdefault(level, []).append(unit.get("id"))
+        if not by_level:
+            self.old_portal.add("группы")
+            self._log("[KTP-MAIN] ⚠️ school.mos.ru классы не отдал — "
+                      "группы берём со старого портала")
         groups = []
         for level in range(1, 12):
             self._log(f"[KTP-MAIN] Загрузка групп для параллели {level}...")
-            items = self._fetch_list(
-                "https://dnevnik.mos.ru/jersey/api/groups",
-                {
-                    "academic_year_id": self.auth.aid,
-                    "class_level_id": level,
-                    "pid": self.auth.pid,
-                    "with_lessons_only": "false",
-                },
-            )
+            items = None
+            if level in by_level:
+                items = self.school.level_groups(level, by_level[level])
+                if items is None:
+                    self._log(
+                        f"[KTP-MAIN] ⚠️ Параллель {level}: school.mos.ru не "
+                        f"отдал группы ({self.school.errors.get('группы', '?')})"
+                        " — берём со старого портала")
+            elif by_level:
+                continue                      # в этой параллели нет классов
+            if items is None:
+                self.old_portal.add(f"группы {level} кл.")
+                items = self._fetch_list(
+                    "https://dnevnik.mos.ru/jersey/api/groups",
+                    {
+                        "academic_year_id": self.auth.aid,
+                        "class_level_id": level,
+                        "pid": self.auth.pid,
+                        "with_lessons_only": "false",
+                    },
+                )
             self._log(f"[KTP-MAIN] Параллель {level}: {len(items)} групп")
             for g in items:
                 if isinstance(g, dict) and not self._skip(g, level):
@@ -189,9 +223,33 @@ class KTPMainCollector:
         запрашивает их порциями через /jersey/api/groups с нагрузкой.
         """
         try:
+            by_id = {g.get("id"): g for g in groups}
+            missing = [g for g in groups
+                       if g.get("id") and not g.get("teachers")]
+            if missing:
+                self._log(f"[KTP-MAIN] Учителя с school.mos.ru: "
+                          f"{len(missing)} групп...")
+                for start in range(0, len(missing), 50):
+                    chunk = missing[start:start + 50]
+                    items = self.school.groups_by_ids(
+                        [g["id"] for g in chunk]) or []
+                    for item in items:
+                        g = by_id.get(item.get("id")) if isinstance(
+                            item, dict) else None
+                        if g is not None and item.get("teachers"):
+                            g["teachers"] = item["teachers"]
+                missing = [g for g in missing if not g.get("teachers")]
+            if 0 < len(missing) <= 300:     # по одной группе — недолго
+                with ThreadPoolExecutor(max_workers=6) as pool:
+                    fresh = list(pool.map(
+                        lambda g: self.school.group(g["id"]), missing))
+                for g, item in zip(missing, fresh):
+                    if isinstance(item, dict) and item.get("teachers"):
+                        g["teachers"] = item["teachers"]
             ids = [str(g["id"]) for g in groups
                    if g.get("id") and not g.get("teachers")]
-            by_id = {g.get("id"): g for g in groups}
+            if ids:
+                self.old_portal.add("учителя")
             for start in range(0, len(ids), 50):
                 self._log(f"[KTP-MAIN] Учителя: {start}/{len(ids)}...")
                 items = self._fetch_list(
@@ -282,20 +340,25 @@ class KTPMainCollector:
 
         try:
             start_date, end_date = self._year_range()
-            items = self._fetch_list(
-                "https://dnevnik.mos.ru/jersey/api/schedule_items",
-                {
-                    "academic_year_id": academic_year_id,
-                    "expose": "true",
-                    "from": start_date,
-                    "group_id": group_id,
-                    "pid": self.auth.pid,
-                    "to": end_date,
-                    "with_course_calendar_info": "true",
-                    "with_group_class_subject_info": "true",
-                    "with_lesson_info": "true",
-                },
-            )
+            items = self.school.schedule(
+                group_id, date.fromisoformat(start_date),
+                date.fromisoformat(end_date))
+            if items is None:
+                self.old_portal.add("расписание")
+                items = self._fetch_list(
+                    "https://dnevnik.mos.ru/jersey/api/schedule_items",
+                    {
+                        "academic_year_id": academic_year_id,
+                        "expose": "true",
+                        "from": start_date,
+                        "group_id": group_id,
+                        "pid": self.auth.pid,
+                        "to": end_date,
+                        "with_course_calendar_info": "true",
+                        "with_group_class_subject_info": "true",
+                        "with_lesson_info": "true",
+                    },
+                )
             items = [i for i in items if isinstance(i, dict)]
             total = len(items)
 

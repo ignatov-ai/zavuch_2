@@ -83,6 +83,11 @@ class DownloadThread(QThread):
         self._is_running = False
         self.log_message.emit("⚠️ Остановка скачивания...")
 
+    def _log_notes(self):
+        """Что пришлось взять со старого портала или не загрузилось."""
+        for note in self.collector.take_notes():
+            self.log_message.emit(f"      ⚠️ {note[0].upper()}{note[1:]}")
+
     def run(self):
         try:
             from collector import MarksDataCollector
@@ -113,6 +118,7 @@ class DownloadThread(QThread):
                     self.log_message.emit(f"\n📁 Обработка класса {class_name}...")
 
                     try:
+                        self.collector.class_level_cache[class_id] = int(level)
                         groups = self.collector.get_groups_for_class(class_id)
                         if not groups:
                             self.log_message.emit(f"   ⚠️ Не удалось получить группы для класса {class_name}")
@@ -137,13 +143,22 @@ class DownloadThread(QThread):
 
                                 self.log_message.emit(f"   📚 Предмет: {subject_name}")
 
-                                students = self.collector.get_students_for_group(group_id, class_id)
+                                students = self.collector.get_students_for_group(
+                                    group_id, class_id, group.get("subject_id"))
+                                self._log_notes()
                                 if not students:
                                     self.log_message.emit(f"      Нет учеников")
                                     continue
                                 self.log_message.emit(f"      Учеников: {len(students)}")
 
-                                marks = self.collector.get_marks_for_group(group_id)
+                                marks = self.collector.get_marks_for_group(
+                                    group_id, int(level))
+                                self._log_notes()
+                                if marks is None:
+                                    self.log_message.emit(
+                                        "      ❌ Отметки не загружены — лист "
+                                        "предмета не создан")
+                                    continue
                                 if not marks:
                                     self.log_message.emit(f"      Нет отметок")
                                     marks = []
@@ -189,6 +204,7 @@ class DownloadThread(QThread):
                                     class_name, class_groups_data, self.collector, level_folder,
                                     signal_callback=self.log_message.emit
                                 )
+                                self._log_notes()
                                 self.log_message.emit(f"   ✅ Файл создан")
                             except Exception as e:
                                 self.log_message.emit(f"   ❌ Ошибка создания файла: {str(e)}")

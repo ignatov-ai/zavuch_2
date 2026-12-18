@@ -16,6 +16,7 @@ import pickle
 from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
 import requests
+import auth_common
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
@@ -278,33 +279,16 @@ class TokenCheckWorker(QThread):
         for c in cj:
             session.cookies.set_cookie(c)
 
-        try:
-            r = session.get("https://dnevnik.mos.ru/core/api/schools", timeout=15)
-        except Exception as e:
-            result["reason"] = f"Ошибка сети: {e}"
+        ok, why = auth_common.check_new_portal(session, "14")
+        self._log(f"[i] Новый портал school.mos.ru: {why}")
+        if not ok:
+            result["reason"] = f"Новый портал не принял токен ({why})"
             self.done.emit(result)
             return
 
-        self._log(f"[i] HTTP {r.status_code}")
-        if r.status_code != 200:
-            result["reason"] = f"HTTP {r.status_code}: {r.text[:200]}"
-            self.done.emit(result)
-            return
-
-        try:
-            data = r.json()
-        except Exception:
-            result["reason"] = "Ответ не JSON"
-            self.done.emit(result)
-            return
-
-        if not data:
-            result["reason"] = "Пустой ответ API"
-            self.done.emit(result)
-            return
-
-        school_name = data[0].get("name", "?")
-        sid = str(data[0].get("id", ""))
+        old_id, old_name = auth_common.school_from_old_portal(session)
+        school_name = old_name or "школа не определена"
+        sid = str(old_id or "")
         self._log(f"[+] Токен принят. Школа: {school_name}")
         result["ok"] = True
         result["school"] = school_name
@@ -418,7 +402,7 @@ class EJDImportWorker(QThread):
             cj.set_cookie(_build_cookie("profile_id", profile_id,
                                         "dnevnik.mos.ru"))
 
-        self._log("[i] Проверяю через dnevnik.mos.ru/core/api/schools...")
+        self._log("[i] Проверяю токен на новом портале school.mos.ru...")
         session = requests.Session()
         session.headers.update({
             "User-Agent": (
@@ -435,34 +419,16 @@ class EJDImportWorker(QThread):
         if profile_id:
             session.headers["Profile-Id"] = profile_id
 
-        try:
-            r = session.get("https://dnevnik.mos.ru/core/api/schools", timeout=15)
-        except Exception as e:
-            self._log(f"[!] Ошибка сети: {e}")
-            result["reason"] = f"Ошибка сети: {e}"
+        ok, why = auth_common.check_new_portal(session, "14")
+        self._log(f"[i] Новый портал school.mos.ru: {why}")
+        if not ok:
+            result["reason"] = f"Новый портал не принял токен ({why})"
             self.done.emit(result)
             return
 
-        self._log(f"[i] HTTP {r.status_code}")
-        if r.status_code != 200:
-            result["reason"] = f"HTTP {r.status_code}: {r.text[:200]}"
-            self.done.emit(result)
-            return
-
-        try:
-            schools = r.json()
-        except Exception:
-            result["reason"] = "Ответ не JSON"
-            self.done.emit(result)
-            return
-
-        if not schools:
-            result["reason"] = "Пустой ответ API"
-            self.done.emit(result)
-            return
-
-        school_name = schools[0].get("name", "?")
-        sid = str(schools[0].get("id", "") or school_id or "")
+        old_id, old_name = auth_common.school_from_old_portal(session)
+        school_name = old_name or "школа не определена"
+        sid = str(old_id or school_id or "")
         self._log(f"[+] Токен принят. Школа: {school_name}")
         result["ok"] = True
         result["school"] = school_name

@@ -864,6 +864,46 @@ class MissingTab(QWidget):
             ws.auto_filter.ref = ws.dimensions
             ws.freeze_panes = 'A2'
 
+            # Лист 2: общая сводка, как в окне пропусков
+            ws2 = wb.create_sheet("Сводка")
+            ws2.append(["Класс", self.selected_class["name"]
+                        if self.selected_class else ""])
+            ws2.append(["Ученик", self.selected_student_name])
+            ws2.append(["Всего пропусков", len(self.missing_data)])
+            for r in (1, 2, 3):
+                ws2.cell(row=r, column=1).font = Font(bold=True)
+            ws2.append([])
+            ws2.append(["Предмет", "Количество пропусков"])
+            head_row = ws2.max_row
+            for col in (1, 2):
+                cell = ws2.cell(row=head_row, column=col)
+                cell.font = header_font
+                cell.fill = header_fill
+                cell.alignment = header_alignment
+            by_subject = defaultdict(int)
+            for item in self.missing_data:
+                by_subject[item["subject"]] += 1
+            for subject, count in sorted(by_subject.items(),
+                                         key=lambda x: x[1], reverse=True):
+                ws2.append([subject, count])
+                cell = ws2.cell(row=ws2.max_row, column=2)
+                cell.alignment = Alignment(horizontal='center')
+                if count >= 5:
+                    cell.fill = PatternFill(start_color="FECACA",
+                                            end_color="FECACA",
+                                            fill_type="solid")
+                elif count >= 2:
+                    cell.fill = PatternFill(start_color="FEF08A",
+                                            end_color="FEF08A",
+                                            fill_type="solid")
+            ws2.append(["Итого", len(self.missing_data)])
+            for col in (1, 2):
+                ws2.cell(row=ws2.max_row, column=col).font = Font(bold=True)
+            ws2.cell(row=ws2.max_row, column=2).alignment = \
+                Alignment(horizontal='center')
+            ws2.column_dimensions['A'].width = 40
+            ws2.column_dimensions['B'].width = 24
+
             wb.save(file_path)
             self.log_signal.emit(f"✅ Excel экспортирован: {file_path}")
             reply = QMessageBox.question(
