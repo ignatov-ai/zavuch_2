@@ -115,11 +115,9 @@ SUCCESS_BTN = """
 # ============================================================
 class MissingClassLoadThread(QThread):
     """
-    Двухэтапная загрузка:
-      1) /reports/api/missing/by_class_unit/json — какие даты у учеников
-         с пропусками.
-      2) /reports/api/missing/by_student/json по каждой такой дате —
-         детализация по предметам.
+    Загрузка пропусков класса через missing_data (school.mos.ru):
+    болезнь по ЕМИАС (б), прочие пропуски журнала (н) — по правилам
+    отчёта по болезням. Старый портал (reports/api/missing) закрыт.
     """
     progress = Signal(int, int, str)
     finished = Signal(dict)   # {class_name: {students, records}}
@@ -140,162 +138,41 @@ class MissingClassLoadThread(QThread):
         self._is_running = False
 
     # ------------------------------------------------------------
-    # Запросы
-    # ------------------------------------------------------------
-    def _fetch_by_class_unit(self):
-        """
-        Один запрос по классу за весь период.
-        Возвращает {student_id: [date_str, ...]}, где есть пропуски.
-        """
-        class_unit_id = self.class_info["id"]
-        begin_date = self.start_date.strftime("%d.%m.%Y")
-        end_date = self.end_date.strftime("%d.%m.%Y")
-        try:
-            data = self.auth.fetch(
-                "https://dnevnik.mos.ru/reports/api/"
-                "missing/by_class_unit/json",
-                params={
-                    "begin_date": begin_date,
-                    "end_date": end_date,
-                    "class_unit_id": class_unit_id,
-                    "pid": self.auth.pid,
-                }
-            )
-        except Exception as e:
-            self.log.emit(f"❌ Ошибка by_class_unit: {e}")
-            return {}
-
-        if not isinstance(data, dict):
-            self.log.emit(f"⚠️ by_class_unit вернул не dict: {type(data)}")
-            return {}
-
-        result = {}
-        for st in (data.get("students") or []):
-            sid = st.get("student_id")
-            if sid is None:
-                continue
-            dates_with_missing = []
-            for d in (st.get("dates") or []):
-                hours = d.get("missing_hours")
-                if hours is None:
-                    continue
-                try:
-                    if int(hours) > 0:
-                        dates_with_missing.append(d.get("date"))
-                except Exception:
-                    continue
-            if dates_with_missing:
-                result[sid] = dates_with_missing
-        return result
-
-    def _fetch_by_student(self, student_id, date_str):
-        """Детализация пропусков ученика за конкретный день."""
-        try:
-            data = self.auth.fetch(
-                "https://dnevnik.mos.ru/reports/api/"
-                "missing/by_student/json",
-                params={
-                    "date": date_str,
-                    "pid": self.auth.pid,
-                    "student_id": student_id,
-                }
-            )
-            if isinstance(data, list):
-                return data
-        except Exception as e:
-            self.log.emit(
-                f"⚠️ by_student {student_id}@{date_str}: {e}"
-            )
-        return []
-
-    # ------------------------------------------------------------
-    # Основной цикл
+    # Основной цикл: те же данные и правила, что в «Отчёте по болезням»
+    # (ЕМИАС + расписание + пропуски журнала на school.mos.ru)
     # ------------------------------------------------------------
     def run(self):
+        class_name = self.class_info["name"]
+        empty = {class_name: {"class_info": self.class_info,
+                              "students": self.students, "records": []}}
         try:
             if not self.auth:
                 self.error.emit("Нет авторизации")
                 self.finished.emit({})
                 return
-
-            class_name = self.class_info["name"]
-
-            # === Шаг 1: by_class_unit ===
+            import missing_data
+            from collector_illness import IllnessError
             self.log.emit(
-                f"📡 {class_name}: запрос by_class_unit "
+                f"📡 {class_name}: ЕМИАС, расписание и пропуски "
                 f"({self.start_date.strftime('%d.%m.%Y')}–"
-                f"{self.end_date.strftime('%d.%m.%Y')})..."
-            )
-            dates_by_student = self._fetch_by_class_unit()
-            # Отчёт портала может содержать выбывших — оставляем только
-            # тех, кто есть в списке обучающихся класса.
-            active_ids = {s["id"] for s in self.students}
-            skipped = [sid for sid in dates_by_student
-                       if sid not in active_ids]
-            if skipped:
-                dates_by_student = {
-                    sid: dates for sid, dates in dates_by_student.items()
-                    if sid in active_ids}
-                self.log.emit(
-                    f"🚪 {class_name}: пропущено выбывших (нет в списке "
-                    f"класса): {len(skipped)}, ID: "
-                    f"{', '.join(str(i) for i in skipped)}"
-                )
-            total_pairs = sum(len(v) for v in dates_by_student.values())
-            self.log.emit(
-                f"📅 {class_name}: учеников с пропусками "
-                f"{len(dates_by_student)}, пар (ученик, дата) {total_pairs}"
-            )
-
-            if not dates_by_student:
-                self.finished.emit({
-                    class_name: {
-                        "class_info": self.class_info,
-                        "students": self.students,
-                        "records": [],
-                    }
-                })
+                f"{self.end_date.strftime('%d.%m.%Y')})...")
+            try:
+                records, errors, _ = missing_data.load_class_records(
+                    self.auth, self.class_info, self.students,
+                    self.start_date, self.end_date, log=self.log.emit,
+                    progress=lambda cur, total, text: self.progress.emit(
+                        cur, total, text),
+                    stop_flag=lambda: not self._is_running)
+            except IllnessError as e:
+                self.error.emit(str(e))
+                self.finished.emit({})
                 return
-
-            # === Шаг 2: by_student по каждой паре ===
-            name_by_id = {s["id"]: s["name"] for s in self.students}
-            records = []
-            processed = 0
-            for sid, dates_list in dates_by_student.items():
-                if not self._is_running:
-                    self.log.emit("⏹ Остановка загрузки...")
-                    break
-                sname = name_by_id[sid]
-                for date_str in dates_list:
-                    if not self._is_running:
-                        break
-                    processed += 1
-                    self.progress.emit(processed, total_pairs, sname)
-                    details = self._fetch_by_student(sid, date_str)
-                    for d in details:
-                        reason_name = d.get(
-                            "nonattendance_reason_name", "Не указано"
-                        )
-                        records.append({
-                            "student_id": sid,
-                            "student_name": sname,
-                            "date": date_str,
-                            "subject": d.get("subject_name", ""),
-                            "teacher": d.get("teacher_fio", ""),
-                            "topic": d.get("lesson_topic", ""),
-                            "reason": reason_name,
-                            "kind": "б" if is_sick_reason(reason_name)
-                                    else "н",
-                        })
-
-            self.finished.emit({
-                class_name: {
-                    "class_info": self.class_info,
-                    "students": self.students,
-                    "records": records,
-                }
-            })
-
+            for text in errors:
+                self.log.emit(f"⚠️ {class_name}: {text}")
+            if not self._is_running:
+                self.log.emit("⏹ Остановка загрузки...")
+            empty[class_name]["records"] = records
+            self.finished.emit(empty)
         except Exception as e:
             import traceback
             self.error.emit(

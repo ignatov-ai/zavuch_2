@@ -133,6 +133,42 @@ SUCCESS_BTN = """
 """
 
 
+class StudentMissingThread(QThread):
+    """Пропуски одного ученика за период (школьный портал, ЕМИАС) —
+    по тем же правилам, что и «Отчёт по болезням»."""
+    progress = Signal(int, int, str)
+    finished_ok = Signal(list, list)       # записи, предупреждения
+    failed = Signal(str)
+    log = Signal(str)
+
+    def __init__(self, auth, class_info, student, start, end):
+        super().__init__()
+        self.auth = auth
+        self.class_info = class_info
+        self.student = student               # {id, name}
+        self.start_dt = start
+        self.end_dt = end
+
+    def run(self):
+        try:
+            import missing_data
+            from collector_illness import IllnessError
+            try:
+                records, errors, _ = missing_data.load_class_records(
+                    self.auth, self.class_info, [self.student],
+                    self.start_dt, self.end_dt, log=self.log.emit,
+                    progress=lambda c, t, text: self.progress.emit(c, t, text),
+                    only_student_ids=[self.student["id"]])
+            except IllnessError as e:
+                self.failed.emit(str(e))
+                return
+            self.finished_ok.emit(records, errors)
+        except Exception as e:
+            import traceback
+            self.failed.emit(f"{type(e).__name__}: {e}\n"
+                             f"{traceback.format_exc()}")
+
+
 class MissingTab(QWidget):
     """Вкладка для просмотра и выгрузки пропусков занятий."""
     log_signal = Signal(str)
@@ -600,59 +636,39 @@ class MissingTab(QWidget):
         self.log_signal.emit(f"👤 Ученик: {self.selected_student_name}")
         self.missing_data = []
 
-        current_date = datetime.strptime(start_date, "%d.%m.%Y")
-        end_date_obj = datetime.strptime(end_date, "%d.%m.%Y")
-        profile_id = self.auth.pid
-        student_id = self.selected_student.get("id")
-        total_days = (end_date_obj - current_date).days + 1
-        processed = 0
+        if not self.selected_class:
+            QMessageBox.warning(self, "Ошибка", "Выберите класс!")
+            self.load_btn.setEnabled(True)
+            return
+        student = {"id": int(self.selected_student.get("id")),
+                   "name": self.selected_student_name}
+        self._thread = StudentMissingThread(
+            self.auth, self.selected_class, student, d1, d2)
+        self._thread.log.connect(self.append_to_console)
+        self._thread.progress.connect(
+            lambda c, t, text: self.log_signal.emit(f"⏳ {text} ({c}%)")
+            if c % 10 == 0 else None)
+        self._thread.finished_ok.connect(self._on_loaded)
+        self._thread.failed.connect(self._on_failed)
+        self._thread.start()
 
-        while current_date <= end_date_obj:
-            date_str = current_date.strftime("%d.%m.%Y")
-            processed += 1
-            if processed % 10 == 0 or processed == total_days:
-                self.log_signal.emit(
-                    f"⏳ Обработка: {processed}/{total_days} дней"
-                )
-            data = self.fetch_missing_for_date(date_str, profile_id, student_id)
-            if data:
-                for item in data:
-                    self.missing_data.append({
-                        "date": date_str,
-                        "subject": item.get("subject_name", ""),
-                        "teacher": item.get("teacher_fio", ""),
-                        "topic": item.get("lesson_topic", ""),
-                        "reason": item.get(
-                            "nonattendance_reason_name", "Не указано"
-                        ),
-                        "teacher_id": item.get("teacher_id"),
-                    })
-            current_date += timedelta(days=1)
-            QApplication.processEvents()
+    def _on_failed(self, text):
+        self.log_signal.emit(f"❌ {text}")
+        self.load_btn.setEnabled(True)
+        QMessageBox.warning(self, "Ошибка", text.splitlines()[0])
 
+    def _on_loaded(self, records, errors):
+        for text in errors:
+            self.log_signal.emit(f"⚠️ {text}")
+        self.missing_data = [{
+            "date": r["date"], "subject": r["subject"],
+            "teacher": r["teacher"], "topic": r["topic"],
+            "reason": r["reason"], "kind": r["kind"],
+            "serious": r.get("serious", False),
+        } for r in records]
         self.log_signal.emit(f"✅ Загружено пропусков: {len(self.missing_data)}")
         self.display_results()
         self.load_btn.setEnabled(True)
-
-    def fetch_missing_for_date(self, date_str, profile_id, student_id):
-        if not self.auth:
-            return []
-        try:
-            url = "https://dnevnik.mos.ru/reports/api/missing/by_student/json"
-            params = {
-                "date": date_str,
-                "pid": profile_id,
-                "student_id": student_id,
-            }
-            response = self.auth.fetch(url, params)
-            if response and isinstance(response, list):
-                return response
-            return []
-        except Exception as e:
-            self.log_signal.emit(
-                f"⚠️ Ошибка при загрузке {date_str}: {str(e)}"
-            )
-            return []
 
     # ------------------------------------------------------------------
     def display_results(self):
@@ -667,7 +683,9 @@ class MissingTab(QWidget):
             return
 
         total = len(self.missing_data)
-        self.total_missing_label.setText(f"Всего пропусков: {total}")
+        sick = sum(1 for r in self.missing_data if r.get("kind") == "б")
+        self.total_missing_label.setText(
+            f"Всего пропусков: {total} (б: {sick}, н: {total - sick})")
 
         subjects_count = defaultdict(int)
         for item in self.missing_data:

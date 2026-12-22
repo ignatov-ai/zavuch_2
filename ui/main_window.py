@@ -12,6 +12,7 @@ import sys
 from PySide6.QtWidgets import *
 from PySide6.QtCore import *
 from PySide6.QtGui import *
+from version import APP_TITLE
 from ui.compact import apply_density
 from ui.download_tab import DownloadTab
 from ui.check_tab import CheckTab
@@ -61,7 +62,7 @@ class MainWindow(QMainWindow):
     # Построение интерфейса
     # ------------------------------------------------------------------
     def initUI(self):
-        self.setWindowTitle("zavuch 2")
+        self.setWindowTitle(APP_TITLE)
 
         # Размер считаем от доступной области (без панели задач)
         avail = QApplication.primaryScreen().availableGeometry()
@@ -91,7 +92,7 @@ class MainWindow(QMainWindow):
         menu_container_layout.setContentsMargins(0, 0, 0, 0)
         menu_container_layout.setSpacing(0)
 
-        self.title_label = QLabel("📚  zavuch 2")
+        self.title_label = QLabel(f"📚  {APP_TITLE}")
         menu_container_layout.addWidget(self.title_label)
 
         self.menu_list = QListWidget()
@@ -354,11 +355,11 @@ class MainWindow(QMainWindow):
 
     def _apply_mode_title(self):
         if self.mode == "ejd":
-            self.setWindowTitle("zavuch 2 — ЭЖД МЭШ")
-            full, icon, color = "📚  zavuch 2 · ЭЖД", "📚", "#1d4ed8"
+            self.setWindowTitle(f"{APP_TITLE} — ЭЖД МЭШ")
+            full, icon, color = f"📚  {APP_TITLE} · ЭЖД", "📚", "#1d4ed8"
         else:
-            self.setWindowTitle("zavuch 2")
-            full, icon, color = "📚  zavuch 2", "📚", "#1d4ed8"
+            self.setWindowTitle(APP_TITLE)
+            full, icon, color = f"📚  {APP_TITLE}", "📚", "#1d4ed8"
 
         if not hasattr(self, "title_label"):
             return

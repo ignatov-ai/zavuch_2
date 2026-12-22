@@ -13,6 +13,7 @@
 import json
 import pickle
 import auth_common
+from version import APP_TITLE
 import shutil
 import threading
 import time
@@ -530,7 +531,7 @@ class AuthWindow(QWidget):
     def __init__(self):
         super().__init__()
 
-        self.setWindowTitle("zavuch 2 — Вход")
+        self.setWindowTitle(f"{APP_TITLE} — Вход")
         _avail = QApplication.primaryScreen().availableGeometry()
         self.resize(min(900, int(_avail.width() * 0.9)),
                     min(860, int(_avail.height() * 0.92)))
@@ -570,7 +571,7 @@ class AuthWindow(QWidget):
         layout = QVBoxLayout(widget)
         layout.setContentsMargins(16, 16, 16, 16)
 
-        title = QLabel("zavuch 2")
+        title = QLabel(APP_TITLE)
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         title.setStyleSheet(
             "font-size: 20px; font-weight: 700; color: #0f172a;"

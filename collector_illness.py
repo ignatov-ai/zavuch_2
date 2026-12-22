@@ -310,7 +310,8 @@ class IllnessCollector:
     # ------------------------------------------------------------------
     def build_report(self, classes, start_date, end_date,
                      include_ndo=False, progress_cb=None,
-                     stop_flag=None, skip_math=True):
+                     stop_flag=None, skip_math=True, only_student_ids=None,
+                     journal_all=False):
         errors = []
         result = {
             "classes": {},
@@ -363,6 +364,9 @@ class IllnessCollector:
             except Exception as e:
                 errors.append(f"{class_name}: класс не вошёл в отчёт — {e}")
                 continue
+            if only_student_ids is not None:
+                wanted = {int(i) for i in only_student_ids}
+                students = [s for s in students if int(s["id"]) in wanted]
             if not students:
                 errors.append(f"{class_name}: в классе не найдено учеников")
                 continue
@@ -554,8 +558,10 @@ class IllnessCollector:
                 taken = {(day, slot) for day, slot, _ in entries}
                 for key, record in absent.items():
                     reason = record.get("nonattendance_reason_id")
-                    if (reason in sick_ids or record.get("absence_reason_id")
-                            == VALID_ABSENCE_ID):
+                    sick_note = reason in sick_ids
+                    valid = (record.get("absence_reason_id")
+                             == VALID_ABSENCE_ID)
+                    if (sick_note or valid) and not journal_all:
                         continue          # пропуск с уважительной причиной
                     lesson = by_id.get(key) or {}
                     spot = (_norm_date(record.get("date")),
@@ -564,11 +570,15 @@ class IllnessCollector:
                         if spot in taken:
                             continue
                         taken.add(spot)
-                    cell["n_journal"] += 1
+                    if sick_note:       # болезнь, отмеченная учителем (без ЕМИАС)
+                        cell["b"] += 1
+                    else:
+                        cell["n_journal"] += 1
                     entries.append((
                         _norm_date(record.get("date")),
                         lesson.get("slot", ""), {
-                            "type": ABSENT_TYPE,
+                            "type": SICK_SIMPLE if sick_note else ABSENT_TYPE,
+                            "source": "journal", "valid": valid,
                             "lesson": lesson.get("label", ""),
                             "topic": lesson.get("topic", ""),
                             "teacher": lesson.get("teacher")
